@@ -53,7 +53,6 @@ import org.springframework.security.oauth2.server.authorization.OAuth2Authorizat
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.authentication.ClientSecretAuthenticationProvider;
-import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator;
 import org.springframework.security.oauth2.server.authorization.client.JdbcRegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
@@ -120,15 +119,13 @@ public class AuthorizationServerConfig {
                                             "ClientSecretAuthenticationProvider not found: client throttle not installed");
                                 })
                                 .errorResponseHandler(new ClientAuthenticationErrorHandler()))
-                        .authorizationEndpoint(authorization -> authorization.authenticationProviders(providers ->
-                                providers.forEach(provider -> {
-                                    if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider codeRequest) {
-                                        // Keep SAS's redirect_uri + scope validation first; per-client rules run after it.
-                                        codeRequest.setAuthenticationValidator(
-                                                new OAuth2AuthorizationCodeRequestAuthenticationValidator()
-                                                        .andThen(authorizationRequestValidator));
-                                    }
-                                })))
+                        .authorizationEndpoint(authorization -> authorization
+                                // Keep SAS's redirect_uri + scope validation first; per-client rules run after it.
+                                // Registered on the endpoint configurer (Spring Security 7.2+) so both the
+                                // pre-validation filter and the authentication provider run the composite validator.
+                                .authorizationCodeRequestAuthenticationValidator(
+                                        new OAuth2AuthorizationCodeRequestAuthenticationValidator()
+                                                .andThen(authorizationRequestValidator)))
                         // Constructed here, never a bean: an AuthenticationConverter bean would replace the
                         // bearer-token converter of every resource-server chain (see the guard's Javadoc).
                         .tokenEndpoint(token -> token.accessTokenRequestConverters(converters ->
