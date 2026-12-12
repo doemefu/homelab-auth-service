@@ -36,18 +36,18 @@ device-service and furchert-ch consume tokens issued by this service — device-
 | Component | Version |
 |-----------|---------|
 | Java | 25 |
-| Spring Boot | 4.1.2 |
-| Spring Authorization Server | via `spring-boot-starter-oauth2-authorization-server` (Spring Boot 4.1 BOM-managed) |
-| springdoc-openapi | 3.1.1 |
+| Spring Boot | 4.2.0 |
+| Spring Authorization Server | via `spring-boot-starter-oauth2-authorization-server` (Spring Boot 4.2 BOM-managed) |
+| springdoc-openapi | 3.2.1 |
 | Testcontainers BOM | 2.0.5 (project-managed via dependencyManagement import) |
 | Base image | `eclipse-temurin:25-jre-alpine` (build stage: `eclipse-temurin:25-jdk-alpine`), both pinned by digest |
 
-## Spring Boot 4.1 Notes
+## Spring Boot 4.2 Notes
 
 - Flyway via `spring-boot-starter-flyway` (no separate dialect dep)
 - Jackson 3 (`tools.jackson` group ID)
 - `@SpringBootTest` needs explicit `@AutoConfigureMockMvc` for MockMvc
-- Spring Security 7.0
+- Spring Security 7.2 (the authorization-code request validator is registered through `authorizationEndpoint(...).authorizationCodeRequestAuthenticationValidator(...)` in `AuthorizationServerConfig`)
 
 ## Agent Team
 
