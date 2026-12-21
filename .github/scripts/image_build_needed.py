@@ -63,7 +63,9 @@ def self_test():
         git(repo, "init", "--quiet", "--initial-branch=main")
         identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false")
 
-        def commit(write=(), remove=()):
+        def commit(write=(), remove=(), copy=()):
+            for source, target in copy:
+                Path(repo, target).write_bytes(Path(repo, source).read_bytes())
             for path in write:
                 file = Path(repo, path)
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -80,13 +82,21 @@ def self_test():
         code = commit(["src/A.java"])
         docs_after_code = commit(["docs/a.md"])
         revert = commit(["src/B.java"])
-        reverted = commit(remove=["src/B.java"])
+        # The docs change keeps the tree diff non-empty, so only the per-commit log can see src/B.java.
+        reverted = commit(["docs/a.md"], ["src/B.java"])
         src_md = commit(["src/main/resources/note.md"])
-        moved = commit(["docs/note.md"], ["src/main/resources/note.md"])
+        # Same bytes, so git would report a rename and hide the old path without --no-renames.
+        moved = commit(remove=["src/main/resources/note.md"], copy=[("src/main/resources/note.md", "docs/note.md")])
         build_yml = commit([".github/workflows/build.yml"])
         nested = commit(["tools/README.md"])
         odd_name = commit(["src/ü.md"])
         empty = commit()
+        git(repo, "checkout", "--quiet", "-b", "side", start)
+        commit(["docs/side.md"])
+        git(repo, "checkout", "--quiet", "-b", "merging", start)
+        commit(["docs/merging.md"])
+        git(repo, *identity, "merge", "--quiet", "--no-commit", "side")
+        merge = commit(["src/A.java"])
         git(repo, "checkout", "--quiet", "--orphan", "other")
         unrelated = commit(["README.md"])
 
@@ -100,6 +110,7 @@ def self_test():
             ("the revert alone", revert, reverted, False),
             ("markdown under src/", reverted, src_md, False),
             ("file moved from src/ to docs/", src_md, moved, False),
+            ("change made inside a merge commit", start, merge, False),
             ("build workflow", moved, build_yml, False),
             ("markdown in an unknown directory", build_yml, nested, False),
             ("quoted file name", nested, odd_name, False),
