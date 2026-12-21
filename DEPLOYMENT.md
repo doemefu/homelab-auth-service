@@ -590,7 +590,7 @@ A lock logs one WARN without username or IP (a client lock names the client id):
 
 ```bash
 kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep "Login throttle:"
-# Login throttle: username locked for 300 s after 10 failed attempts
+# Login throttle: username locked for 300 s after 10 failed attempts    (600 s, then 900 s for consecutive locks, #155)
 # Login throttle: client 'device-service' locked for 300 s after 10 failed attempts
 # Login throttle: client 'device-service' in strict mode for 300 s after 50 failed attempts from all sources (one attempt at a time per source, rejected after one failure)
 ```
@@ -603,8 +603,11 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
 - **Kill switch:** add `APP_LOGIN_THROTTLE_ENABLED` with value `"false"` to the container `env` in
   `k8s/deployment.yaml` (pull request, merge, Flux applies it). Thresholds can be changed the same way, for example
   `APP_LOGIN_THROTTLE_USER_MAX_FAILURES`; durations need a unit (`15m`), and values under 1 s fail start-up.
+- **Username lock escalation (#155):** `APP_LOGIN_THROTTLE_USER_LOCK_ESCALATION_MAX_DURATION` (default `15m`) and
+  `APP_LOGIN_THROTTLE_USER_LOCK_ESCALATION_RESET_AFTER` (default `1h`). Set the first one to `5m` to turn escalation off.
 - **Owner kept out right after a restart:** a restart (every merge) empties the known-network list, so a targeted
-  attack on the owner's username can block new logins from every network for as long as it runs. Recovery: set
+  attack on the owner's username can block new logins from every network for as long as it runs, plus the rest of the
+  last lock (at most 15 min, #155). Recovery: set
   the kill switch by pull request (the GitHub web UI needs no auth-service login), or raise
   `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` the same way.
 - **Rollback:** `git revert` the merge commit on `main`; CI builds the image and Flux rolls it out.

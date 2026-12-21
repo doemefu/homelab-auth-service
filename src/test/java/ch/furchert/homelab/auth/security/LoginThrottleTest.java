@@ -404,6 +404,119 @@ class LoginThrottleTest {
                 .doesNotContain("secret-looking-name").doesNotContain("203.0.113.77");
     }
 
+    /** Trips the username lock from fresh addresses (no IP lock) and returns how long it lasts. */
+    private Duration lockUsername(String user, int round) {
+        for (int i = 0; i < 3; i++) {
+            assertThat(login(user, "203.0." + round + "." + i, Outcome.FAILURE)).isTrue();
+        }
+        Admission locked = throttle.acquireLogin(user, "198.51.100.1");
+        assertThat(locked.admitted()).isFalse();
+        return locked.retryAfter();
+    }
+
+    @Test
+    void consecutiveUsernameLocksDoubleUpToTheCap() {
+        List<Duration> locks = new ArrayList<>();
+        for (int round = 0; round < 5; round++) {
+            Duration lock = lockUsername("owner", round);
+            locks.add(lock);
+            clock.advance(lock.plusSeconds(1));
+            throttle.purgeExpired();   // the scheduled purge must not forget the escalation
+        }
+        assertThat(locks).containsExactly(Duration.ofMinutes(5), Duration.ofMinutes(10), Duration.ofMinutes(15),
+                Duration.ofMinutes(15), Duration.ofMinutes(15));
+        assertThat(lockUsername("other", 9)).isEqualTo(Duration.ofMinutes(5));   // per username
+    }
+
+    @Test
+    void escalationEndsAfterAQuietPeriod() {
+        clock.advance(lockUsername("owner", 0));
+        clock.advance(lockUsername("owner", 1));   // 10 min
+        clock.advance(Duration.ofHours(1).minusSeconds(1));
+        assertThat(lockUsername("owner", 2)).isEqualTo(Duration.ofMinutes(15));
+        clock.advance(Duration.ofMinutes(15).plusHours(1));
+        throttle.purgeExpired();
+        assertThat(throttle.trackedEntries()).isZero();
+        assertThat(lockUsername("owner", 3)).isEqualTo(Duration.ofMinutes(5));
+    }
+
+    @Test
+    void aKnownNetworkPassesAnEscalatedUsernameLock() {
+        login("owner", "192.0.2.10", Outcome.SUCCESS);
+        for (int round = 0; round < 4; round++) {
+            Duration lock = lockUsername("owner", round);
+            assertThat(login("owner", "192.0.2.10", Outcome.NONE)).isTrue();
+            clock.advance(lock.plusSeconds(1));
+        }
+        assertThat(lockUsername("owner", 4)).isEqualTo(Duration.ofMinutes(15));
+        assertThat(login("owner", "192.0.2.10", Outcome.SUCCESS)).isTrue();
+        assertThat(throttle.acquireLogin("owner", "198.51.100.1").admitted()).isFalse();   // the lock itself stays
+    }
+
+    @Test
+    void aSuccessEndsTheEscalation() {
+        clock.advance(lockUsername("owner", 0).plusSeconds(1));
+        login("owner", "192.0.2.10", Outcome.SUCCESS);
+        assertThat(lockUsername("owner", 1)).isEqualTo(Duration.ofMinutes(5));
+    }
+
+    @Test
+    void failuresFromAKnownNetworkDuringALockDoNotEscalate() {
+        login("owner", "192.0.2.10", Outcome.SUCCESS);
+        lockUsername("owner", 0);
+        for (int i = 0; i < 4; i++) {
+            assertThat(login("owner", "192.0.2.10", Outcome.FAILURE)).isTrue();
+        }
+        assertThat(throttle.acquireLogin("owner", "198.51.100.1").retryAfter()).isEqualTo(Duration.ofMinutes(5));
+        clock.advance(Duration.ofMinutes(5).plusSeconds(1));
+        assertThat(lockUsername("owner", 1)).isEqualTo(Duration.ofMinutes(10));   // second lock, not a later one
+    }
+
+    @Test
+    void onlyTheUsernameLockEscalates() {
+        for (int round = 0; round < 2; round++) {
+            for (int i = 0; i < 5; i++) {
+                login("guess" + round + i, "192.0.2.10", Outcome.FAILURE);
+            }
+            assertThat(throttle.acquireLogin("fresh" + round, "192.0.2.10").retryAfter())
+                    .isEqualTo(Duration.ofMinutes(15));
+            for (int i = 0; i < 3; i++) {
+                client("device-service", "192.0.2.20", "wrong" + i, Outcome.FAILURE);
+            }
+            assertThat(throttle.acquireClient("device-service", "192.0.2.20", "x").retryAfter())
+                    .isEqualTo(Duration.ofMinutes(5));
+            clock.advance(Duration.ofMinutes(15).plusSeconds(1));
+        }
+    }
+
+    @Test
+    void aCapAtOrBelowTheLockDurationTurnsEscalationOff() {
+        props.getUserLockEscalation().setMaxDuration(Duration.ofMinutes(1));
+        for (int round = 0; round < 3; round++) {
+            Duration lock = lockUsername("owner", round);
+            assertThat(lock).isEqualTo(Duration.ofMinutes(5));   // never shorter than lock-duration
+            clock.advance(lock.plusSeconds(1));
+        }
+    }
+
+    @Test
+    void theEscalationMemoryNeverFillsTheTable() {
+        props.setMaxEntries(4);
+        for (int i = 0; i < 4; i++) {
+            lockUsername("user" + i, i);
+        }
+        clock.advance(Duration.ofMinutes(5).plusSeconds(1));   // locks over, only the memory is left
+        assertThat(login("newcomer", null, Outcome.FAILURE)).isTrue();
+        assertThat(throttle.peek("user", "newcomer")).isNotNull();   // tracked, not on an overflow shard
+    }
+
+    @Test
+    void lockWarningNamesTheEscalatedDuration(CapturedOutput out) {
+        clock.advance(lockUsername("owner", 0).plusSeconds(1));
+        lockUsername("owner", 1);
+        assertThat(out.getAll()).contains("Login throttle: username locked for 600 s after 3 failed attempts");
+    }
+
     @Test
     void clientLocksPerIpAndClientId() {
         for (int i = 0; i < 3; i++) {

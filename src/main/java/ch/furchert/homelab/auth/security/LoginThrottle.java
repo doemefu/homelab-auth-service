@@ -60,7 +60,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * </ul>
  * Only failures count. {@code max-failures} failures inside {@code window} lock the key for
  * {@code lock-duration}; attempts during a lock are rejected before any credential check and are not
- * counted, so a lock always ends. A success resets the count but never lifts an active lock. For
+ * counted, so a lock always ends. Only the username lock escalates (#155): each further lock doubles, up to
+ * {@code user-lock-escalation.max-duration}, until a success or a quiet {@code reset-after} period; known
+ * networks pass it whatever its length. A success resets the count but never lifts an active lock. For
  * attempts without an exemption, failures plus attempts in flight never exceed {@code max-failures}.
  * Keys are salted SHA-256 digests, so neither huge inputs nor plaintext usernames are kept and table
  * positions cannot be predicted. When a table is full of active entries, a new key is counted on one of
@@ -107,14 +109,35 @@ public class LoginThrottle {
     record Key(long a, long b, long c, long d) {
     }
 
-    record Counter(int failures, int inFlight, long windowStart, long lockedUntil) {
+    /** {@code locks}: consecutive locks so far, remembered until {@code locksUntil}; always 0 for non-username keys. */
+    record Counter(int failures, int inFlight, long windowStart, long lockedUntil, int locks, long locksUntil) {
+        static Counter fresh(long now) {
+            return new Counter(0, 0, now, 0, 0, 0);
+        }
+
         boolean lockedAt(long now) {
             return lockedUntil > now;
         }
 
-        boolean idleAt(long now) {
-            return failures == 0 && inFlight == 0 && !lockedAt(now);
+        int locksAt(long now) {
+            return locksUntil > now ? locks : 0;
         }
+
+        boolean idleAt(long now) {
+            return failures == 0 && inFlight == 0 && !lockedAt(now) && locksAt(now) == 0;
+        }
+
+        Counter restartedAt(long now) {
+            return new Counter(0, inFlight, now, 0, locks, locksUntil);
+        }
+
+        Counter withOneMoreInFlight(long lockedUntil) {
+            return new Counter(failures, inFlight + 1, windowStart, lockedUntil, locks, locksUntil);
+        }
+    }
+
+    /** A lock that an attempt has just caused. */
+    private record NewLock(int failures, Duration duration) {
     }
 
     public record Admission(boolean admitted, Ticket ticket, Duration retryAfter) {
@@ -196,8 +219,9 @@ public class LoginThrottle {
             overflowed.put(kind, new AtomicLong());
         }
         if (properties.isEnabled()) {
-            log.info("Login throttle enabled: username {}, client IP {}, client {}, client id strict mode {} "
-                            + "(max failures / window / lock)", describe(properties.getUser()),
+            log.info("Login throttle enabled: username {} (lock escalates to {}), client IP {}, client {}, "
+                            + "client id strict mode {} (max failures / window / lock)", describe(properties.getUser()),
+                    properties.getUserLockEscalation().getMaxDuration(),
                     describe(properties.getIp()), describe(properties.getClient()), describe(properties.getClientId()));
         } else {
             log.warn("Login throttle DISABLED (app.login-throttle.enabled=false): no brute-force protection "
@@ -334,9 +358,9 @@ public class LoginThrottle {
         }
         long now = clock.millis();
         for (Slot slot : ticket.slots) {
-            int lockedAfter = completeSlot(slot, outcome, now);
-            if (lockedAfter > 0) {
-                logLock(slot.kind(), ticket.clientId, lockedAfter);
+            NewLock lock = completeSlot(slot, outcome, now);
+            if (lock != null) {
+                logLock(slot.kind(), ticket.clientId, lock);
             }
         }
         if (outcome == Outcome.SUCCESS) {
@@ -457,10 +481,10 @@ public class LoginThrottle {
             return null;
         }
         if (c.lockedUntil() != 0 && c.lockedUntil() <= now) {
-            return new Counter(0, c.inFlight(), now, 0);
+            return c.restartedAt(now);
         }
         if (c.lockedUntil() == 0 && now - c.windowStart() >= limits.getWindow().toMillis()) {
-            return new Counter(0, c.inFlight(), now, 0);
+            return c.restartedAt(now);
         }
         return c;
     }
@@ -487,7 +511,7 @@ public class LoginThrottle {
         map.compute(slotKey, (k, old) -> {
             Counter c = normalize(old, limits, now);
             if (c == null) {
-                c = new Counter(0, 0, now, 0);
+                c = Counter.fresh(now);
             }
             int max = limits.getMaxFailures();
             // Overflow keys are shared, so they never lock: a short window and the in-flight bound reject fast.
@@ -511,7 +535,7 @@ public class LoginThrottle {
                 return c.idleAt(now) ? null : c;
             }
             out[0] = new Reservation(true, new Slot(kind, slotKey, overflowSlot), locked, Duration.ZERO);
-            return new Counter(c.failures(), c.inFlight() + 1, c.windowStart(), overflowSlot ? 0 : c.lockedUntil());
+            return c.withOneMoreInFlight(overflowSlot ? 0 : c.lockedUntil());
         });
         return out[0];
     }
@@ -525,21 +549,42 @@ public class LoginThrottle {
         slots.forEach(slot -> completeSlot(slot, Outcome.NONE, now));
     }
 
-    /** @return the failure count that just locked the key, or 0 */
-    private int completeSlot(Slot slot, Outcome outcome, long now) {
+    /** Doubles per consecutive username lock, capped; never shorter than the configured lock. */
+    private Duration lockDuration(Kind kind, int previousLocks) {
+        Duration base = limits(kind).getLockDuration();
+        Duration cap = properties.getUserLockEscalation().getMaxDuration();
+        Duration duration = base;
+        for (int i = 0; kind == Kind.USER && i < previousLocks && duration.compareTo(cap) < 0; i++) {
+            duration = duration.multipliedBy(2);
+            if (duration.compareTo(cap) > 0) {
+                duration = cap;
+            }
+        }
+        return duration;
+    }
+
+    /** @return the lock this attempt has just caused, or null */
+    private NewLock completeSlot(Slot slot, Outcome outcome, long now) {
         Limits limits = slot.overflow() ? overflowLimits(slot.kind()) : limits(slot.kind());
-        int[] lockedAfter = {0};
+        NewLock[] newLock = {null};
         counters.get(slot.kind()).computeIfPresent(slot.key(), (k, old) -> {
             Counter c = normalize(old, limits, now);
             int inFlight = Math.max(0, c.inFlight() - 1);
             int failures = c.failures();
             long windowStart = c.windowStart();
             long lockedUntil = c.lockedUntil();
+            int locks = c.locksAt(now);
+            long locksUntil = c.locksUntil();
             if (outcome == Outcome.FAILURE) {
                 failures++;
                 if (!slot.overflow() && failures >= limits.getMaxFailures() && lockedUntil <= now) {
-                    lockedUntil = now + limits.getLockDuration().toMillis();
-                    lockedAfter[0] = failures;
+                    Duration duration = lockDuration(slot.kind(), locks);
+                    lockedUntil = now + duration.toMillis();
+                    newLock[0] = new NewLock(failures, duration);
+                    if (slot.kind() == Kind.USER) {
+                        locks++;
+                        locksUntil = lockedUntil + properties.getUserLockEscalation().getResetAfter().toMillis();
+                    }
                 }
             } else if (outcome == Outcome.SUCCESS && slot.kind() != Kind.IP && slot.kind() != Kind.CLIENT_ID
                     && !slot.overflow()) {
@@ -548,15 +593,17 @@ public class LoginThrottle {
                 // one user's success proves nothing about the others and never resets it.
                 failures = 0;
                 windowStart = now;
+                locks = 0;
             }
-            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil);
+            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil, locks, locksUntil);
             return next.idleAt(now) ? null : next;
         });
-        return lockedAfter[0];
+        return newLock[0];
     }
 
-    private void logLock(Kind kind, String clientId, int failures) {
-        long seconds = limits(kind).getLockDuration().toSeconds();
+    private void logLock(Kind kind, String clientId, NewLock lock) {
+        long seconds = lock.duration().toSeconds();
+        int failures = lock.failures();
         if (kind == Kind.CLIENT) {
             // Failures are only counted for registered clients, so this is never attacker-chosen text.
             log.warn("Login throttle: client '{}' locked for {} s after {} failed attempts",

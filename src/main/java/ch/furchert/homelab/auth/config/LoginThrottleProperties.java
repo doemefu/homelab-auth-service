@@ -29,6 +29,11 @@ public class LoginThrottleProperties {
     @NotNull
     private Limits user = new Limits(10, Duration.ofMinutes(15), Duration.ofMinutes(5));
 
+    /** Longer username locks on consecutive breaches (#155). */
+    @Valid
+    @NotNull
+    private Escalation userLockEscalation = new Escalation();
+
     /** Per client IP (IPv6 aggregated to its /64), form login only. */
     @Valid
     @NotNull
@@ -56,6 +61,22 @@ public class LoginThrottleProperties {
     /** Upper bound of tracked username keys and of tracked IP keys (each). */
     @Positive
     private int maxEntries = 30_000;
+
+    /** Each further username lock doubles {@code user.lock-duration}. */
+    @Getter
+    @Setter
+    public static class Escalation {
+
+        /** Longest username lock; at or below {@code user.lock-duration} every lock keeps that duration. */
+        @NotNull
+        @DurationMin(seconds = 1)
+        private Duration maxDuration = Duration.ofMinutes(15);
+
+        /** This long after a lock ended without a new one, the next lock starts at the base duration again. */
+        @NotNull
+        @DurationMin(seconds = 1)
+        private Duration resetAfter = Duration.ofHours(1);
+    }
 
     @Getter
     @Setter
