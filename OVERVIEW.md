@@ -49,7 +49,7 @@ auth-service (this service)
 | **Administration** | Admin API | Full user CRUD with role elevation |
 | | Token Cleanup | Automatic purge of expired OAuth2 authorizations (hourly) |
 | | Health Checks | `/actuator/health` for liveness/readiness |
-| | OpenAPI Docs | Swagger UI at `/swagger-ui.html` |
+| | OpenAPI Docs | Swagger UI at `/swagger-ui.html`, in-cluster only |
 
 ### Security Features
 
@@ -68,6 +68,8 @@ auth-service (this service)
 
 - **Production:** `https://auth.furchert.ch`
 - **Cluster-internal:** `http://auth-service.apps.svc.cluster.local:8080`
+
+The admin API (`/api/v1/*`), the Swagger UI and the OpenAPI documents are internal-only: the Cloudflare Tunnel answers `404` for them on the public hostname (doemefu/homelab#306). Use the cluster-internal URL, or a port-forward from a workstation ([INTERFACES.md §4](./INTERFACES.md#4-rest-api-interface)).
 
 ### OIDC Endpoints
 
@@ -122,8 +124,8 @@ See [INTERFACES.md §2](./INTERFACES.md) for the payload and configuration.
 |--------|------|------|-------------|
 | GET | `/actuator/health` | None | Health check — K8s liveness/readiness |
 | GET | `/actuator/info` | None | Service metadata |
-| GET | `/swagger-ui.html` | Session (form login) | Swagger UI — interactive API documentation |
-| GET | `/api-docs` | Session (form login) | OpenAPI JSON specification |
+| GET | `/swagger-ui.html` | Session (form login) | Swagger UI — interactive API documentation (in-cluster only) |
+| GET | `/api-docs` | Session (form login) | OpenAPI JSON specification (in-cluster only) |
 
 ---
 
