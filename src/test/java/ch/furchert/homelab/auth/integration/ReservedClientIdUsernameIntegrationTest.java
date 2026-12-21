@@ -54,10 +54,10 @@ class ReservedClientIdUsernameIntegrationTest extends AbstractIntegrationTest {
     @Test
     void creatingAUserNamedLikeAStoredClientIsRejected() throws Exception {
         try {
-            createUser("furchert-ch").andExpect(status().isBadRequest())
+            createUser("furchert-ch").andExpect(status().isConflict())
                     .andExpect(jsonPath("$.error").value("username not available"))
                     .andExpect(jsonPath("$.details.username").value("not available"));
-            createUser("HomeAssistant").andExpect(status().isBadRequest());
+            createUser("HomeAssistant").andExpect(status().isConflict());
             assertThat(userRepository.findByUsername("furchert-ch")).isEmpty();
             assertThat(userRepository.findByUsername("HomeAssistant")).isEmpty();
         } finally {
@@ -72,8 +72,8 @@ class ReservedClientIdUsernameIntegrationTest extends AbstractIntegrationTest {
         try {
             asAdmin(post("/api/v1/clients"), "{\"clientId\":\"" + clientId + "\"}").andExpect(status().isCreated());
 
-            createUser(clientId).andExpect(status().isBadRequest());
-            createUser("WA5-Dev-Reserved").andExpect(status().isBadRequest());
+            createUser(clientId).andExpect(status().isConflict());
+            createUser("WA5-Dev-Reserved").andExpect(status().isConflict());
             assertThat(userRepository.findByUsername(clientId)).isEmpty();
         } finally {
             jdbc.update("DELETE FROM oauth2_registered_client WHERE client_id = ?", clientId);
@@ -93,7 +93,7 @@ class ReservedClientIdUsernameIntegrationTest extends AbstractIntegrationTest {
             long id = userRepository.save(user).getId();
 
             asAdmin(put("/api/v1/users/" + id), "{\"username\":\"Device-Service\"}")
-                    .andExpect(status().isBadRequest())
+                    .andExpect(status().isConflict())
                     .andExpect(jsonPath("$.error").value("username not available"));
 
             assertThat(userRepository.findById(id).orElseThrow().getUsername()).isEqualTo(name);

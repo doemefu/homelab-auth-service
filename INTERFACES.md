@@ -591,9 +591,18 @@ stored in `oauth2_registered_client`, including IoT device clients (§8). Today 
 `device-service`, `litellm`, `furchert-ch`, `data-service`, `claude-mcp-hub`,
 `claude-club-mcp` and every device client id
 (keep this list in step with `app.oidc.clients` in `application.yaml`).
-`POST /users` or a rename via `PUT /users/{id}` to a reserved name answers `400`
-(`"error": "username not available"`, `"details": {"username": "not available"}`); updates without a rename
-are not affected.
+`POST /users` or a rename via `PUT /users/{id}` to a reserved name answers `409`
+(`"error": "username not available"`, `"details": {"username": "not available"}`; `400` before #103); updates
+without a rename are not affected. The other direction, a device client named like a user, answers `409` too (§8).
+
+**Shared `sub` namespace (#103).** `sub` is the username in a user's token and the `client_id` in a
+`client_credentials` token, so `sub` alone does not say which kind of principal a token stands for. The rule above
+keeps the two sets apart; user and device-client changes through the API take one database lock, so two requests at
+the same time cannot both get a name. No database constraint enforces it: rows written with `psql`, and a client id
+added to `application.yaml` while a user already has that name, are not checked (`DEPLOYMENT.md` § Runbooks "Check
+usernames against client ids"). A resource server that authorizes a service must therefore require a claim that users
+cannot carry: a service scope (§1 "Service scopes", issued only through `client_credentials`), or `device_id` for an
+IoT device (§8). It may check `sub` in addition, to tell services apart, but never as the only criterion.
 
 **Error messages (#151).** Admin API errors never echo request input: `error` is a constant text and `details`
 (when present) maps the request field to a constant text, for example `400` `"username already in use"` /
@@ -602,7 +611,8 @@ are not affected.
 `"Current password is incorrect"` / `{"currentPassword": "required" | "incorrect"}`, `"page must be >= 0"`,
 `"size must be between 1 and 100"`, and for `GET /login-events` `"after must be >= 0"` / `{"after": "must be >= 0"}`
 and `"limit must be between 1 and 1000"` / `{"limit": "must be between 1 and 1000"}`; `404` `"unknown user"` and `"unknown client"`; `409` `"client already exists"`
-/ `{"clientId": "already exists"}` and `"client id not available"` / `{"clientId": "not available"}`. Any other
+/ `{"clientId": "already exists"}`, `"client id not available"` / `{"clientId": "not available"}` and
+`"username not available"` / `{"username": "not available"}`. Any other
 `400` from a rejected argument answers `"invalid request"`. Request-validation errors keep
 `"Validation failed"` with the field messages under `details`.
 

@@ -8,6 +8,7 @@ import ch.furchert.homelab.auth.dto.UserResponse;
 import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.exception.InvalidInputException;
+import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
@@ -39,7 +40,7 @@ public class UserService {
     public UserResponse createUser(CreateUserRequest request) {
         reservedClientIds.lockIdentityNamespace();
         if (reservedClientIds.isReserved(request.username())) {
-            throw invalid("username not available", "username", "not available");
+            throw usernameReserved();
         }
         if (userRepository.existsByUsername(request.username())) {
             throw invalid("username already in use", "username", "already in use");
@@ -83,7 +84,7 @@ public class UserService {
         if (request.username() != null && !request.username().equals(user.getUsername())) {
             reservedClientIds.lockIdentityNamespace();
             if (reservedClientIds.isReserved(request.username())) {
-                throw invalid("username not available", "username", "not available");
+                throw usernameReserved();
             }
             if (userRepository.existsByUsername(request.username())) {
                 throw invalid("username already in use", "username", "already in use");
@@ -169,6 +170,11 @@ public class UserService {
     /** Constant message and details (#151): an error body never echoes request input. */
     private static InvalidInputException invalid(String message, String field, String detail) {
         return new InvalidInputException(message, Map.of(field, detail));
+    }
+
+    /** The name belongs to a registered client: 409, like a device client that asks for a username (#103). */
+    private static ResourceConflictException usernameReserved() {
+        return new ResourceConflictException("username not available", Map.of("username", "not available"));
     }
 
     private User findById(Long id) {
