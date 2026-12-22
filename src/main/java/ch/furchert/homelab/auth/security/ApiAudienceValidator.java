@@ -8,24 +8,22 @@ import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidationException;
 
-import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 
 /**
- * Accepts a bearer token on the admin API ({@code /api/v1/**}) only if its {@code aud} names one of the
- * first-party clients that call it (#153). Spring Authorization Server sets {@code aud} to the requesting
- * client's id, so tokens issued to any other relying party are refused even when they carry an admin role.
- * Interim step until resource-scoped audiences exist (#101).
+ * Accepts a bearer token on the admin API ({@code /api/v1/**}) only if its {@code aud} contains this API's own
+ * audience (docs/054, #101). A client id in {@code aud} is not enough, so a token without the API's audience is
+ * refused even when it carries an admin role. {@code app.oidc} decides at issuance which tokens get it:
  * <ul>
- *   <li>{@code furchert-ch}: the signed-in admin's access token for {@code /dashboard/auth};</li>
- *   <li>{@code device-service}: its {@code client_credentials} token for {@code /api/v1/clients};</li>
- *   <li>{@code data-service}: its {@code client_credentials} token for {@code /api/v1/login-events}.</li>
+ *   <li>{@code furchert-ch}: the signed-in user's access token ({@code user-token-audiences});</li>
+ *   <li>{@code device-service}: its {@code client_credentials} token with scope {@code clients:admin};</li>
+ *   <li>{@code data-service}: its {@code client_credentials} token with scope {@code login-events:read}.</li>
  * </ul>
  */
 public class ApiAudienceValidator implements OAuth2TokenValidator<Jwt> {
 
-    public static final Set<String> ALLOWED_AUDIENCES = Set.of("furchert-ch", "device-service", "data-service");
+    /** Must equal the value mapped in {@code app.oidc} (checked by {@code ProductionYamlServiceAudiencesTest}). */
+    public static final String AUDIENCE = "https://auth.furchert.ch/api/v1";
 
     private static final OAuth2Error NOT_FOR_THIS_API = new OAuth2Error(OAuth2ErrorCodes.INVALID_TOKEN,
             "The token audience is not accepted by this API", null);
@@ -46,7 +44,7 @@ public class ApiAudienceValidator implements OAuth2TokenValidator<Jwt> {
     @Override
     public OAuth2TokenValidatorResult validate(Jwt token) {
         List<String> audience = token.getAudience();
-        return audience != null && !Collections.disjoint(audience, ALLOWED_AUDIENCES)
+        return audience != null && audience.contains(AUDIENCE)
                 ? OAuth2TokenValidatorResult.success()
                 : OAuth2TokenValidatorResult.failure(NOT_FOR_THIS_API);
     }

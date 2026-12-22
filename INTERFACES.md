@@ -123,8 +123,8 @@ infrastructure `docs/054-access-token-audiences.md`, #101). ID tokens keep `aud`
 
 - The values are identifiers, compared exactly; they need not resolve. `https://data.furchert.ch` has no DNS record.
 - One value is serialised as a string, several as an array; accept both.
-- A service should require its own audience and nothing else. The client id stays in `aud` so that services which
-  still check it keep working, also after a rollback; do not build new checks on it.
+- A service requires its own audience, never a client id; auth-service (`/api/v1/**`), device-service and data-service
+  do. The client id stays in `aud`, but do not build checks on it.
 - Configuration: `app.oidc.scope-audiences` maps a service scope to a service, `user-token-audiences` lists the
   services of a client's user tokens (§2). Both are read at every token issue, so a change needs no migration and
   reaches a signed-in user with the next refresh.
@@ -291,10 +291,8 @@ curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
 
 Transport: this call is cluster-internal plain HTTP, the same path as every other
 in-cluster call to auth-service (TLS terminates at the Cloudflare edge), so the
-client secret crosses the cluster pod network as Basic auth. No NetworkPolicy
-restricts who can reach auth-service today; the mitigation is the NetworkPolicy
-follow-up in `../docs/060-network-monitoring.md` §10 (auth-service :8080 ingress
-only from cloudflared, furchert-ch and data-service).
+client secret crosses the cluster pod network as Basic auth. The NetworkPolicy
+`apps/auth-service` limits who can reach :8080 ("Important Notes", item 5, "Client IP").
 
 The access token carries `sub=furchert-ch`, `aud` = `furchert-ch` and
 `https://data.furchert.ch`, and `scope=["netmon:read"]`, with no `role` and no `device_id` claim. Only explicitly
@@ -316,8 +314,8 @@ the same cluster-internal transport as the `netmon:read` token above.
 | `analytics:write` | forward queue | `POST /api/webanalytics/events` |
 | `analytics:read` | `/dashboard/analytics` | `GET /api/webanalytics/*` |
 
-data-service accepts a token only with the scope **and** `sub` in its configured
-client allowlist (`webanalytics.api.write-clients` / `read-clients`).
+data-service accepts a token only with its own audience `https://data.furchert.ch`
+**and** the scope; a token with a `role` claim gets `403`.
 
 ```bash
 curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
@@ -375,7 +373,7 @@ curl -s -u "data-service:${AUTH_CLIENT_SECRET}" \
 | Field | Meaning |
 |---|---|
 | `outcome` | `success`; `locked` = the account is not `ACTIVE` (checked before the password); `failure` = anything else |
-| `clientIp`, `ipSource` | `CF-Connecting-IP` when it holds a valid IP literal (`cf-connecting-ip`), else the request's remote address (`remote-addr`). Tomcat's RemoteIpValve can already derive the remote address from `X-Forwarded-For`, so both are header-derived and spoofable in-cluster. `clientIp` is `null` when neither is a valid IP. |
+| `clientIp`, `ipSource` | `CF-Connecting-IP` when it holds a valid IP literal (`cf-connecting-ip`), else the request's remote address (`remote-addr`). Tomcat's RemoteIpValve can already derive the remote address from `X-Forwarded-For`, so both are header-derived; they are trusted only from the callers the NetworkPolicy admits ("Important Notes", item 5, "Client IP"). `clientIp` is `null` when neither is a valid IP. |
 | `usernameHmac` | Lowercase hex `HMAC-SHA256(LOGIN_EVENT_HMAC_KEY, lowercase(trim(submitted username)))`. The key never leaves auth-service. |
 | `subject` | Plaintext username, set **only** for `success` |
 | `userAgent` | Truncated to 512 characters; `null` when absent |
@@ -618,7 +616,7 @@ The REST API uses **Bearer token authentication** with JWT tokens obtained via O
 
 - **Header:** `Authorization: Bearer <token>`
 - **Token Type:** Access token from OIDC token endpoint. **ID tokens are rejected** with `401`, recognised by their `azp` claim: Spring Authorization Server sets `azp` on every ID token and on no access token. ID tokens are signed with the same key and carry `role` too, so without this check an ID token, which every OIDC client receives, would act as an access token for its 30 min lifetime.
-- **Audience (#153):** only access tokens whose `aud` contains `furchert-ch`, `device-service` or `data-service` are accepted; any other token answers `401`. `aud` contains the client that requested the token (audience-bound clients excepted), so an access token issued to another relying party (for example LiteLLM) is refused here even when it carries `role: ADMIN`. A new caller of this API needs its client id added to `ApiAudienceValidator` first. This is an interim rule until this API requires its own audience `https://auth.furchert.ch/api/v1` (#101, last step); tokens already carry that value. It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
+- **Audience (#101):** only access tokens whose `aud` contains this API's own name, `https://auth.furchert.ch/api/v1`, are accepted; any other token answers `401`, also one with `role: ADMIN` and also one that names only a client id (for example a token issued to LiteLLM). §1 "Access Token Audience" lists the tokens that carry it. A new caller needs a mapped scope (`app.oidc.scope-audiences`) or, for user tokens, `user-token-audiences` on its client; a new service scope also needs an entry in `ServiceScopes` (code). It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
 
 ### Authorization Rules
 
@@ -940,8 +938,8 @@ signature via `/oauth2/jwks` like any other token.
 5. **Failed-attempt throttle (#104):** in-memory, temporary locks; only failures count; `users.status` is never changed and no authorization is revoked. Defaults (`app.login-throttle.*`):
    - `POST /login`: per submitted username (lower-cased, trimmed; existing or not) 10 failures in 15 min lock it for 5 min, and per client IP (IPv6 aggregated to its /64) 8 failures in 15 min lock it for 15 min. A throttled attempt is redirected to `/login?throttled` before any credential check ("Too many failed sign-in attempts"), the same for existing and unknown usernames. A (username, network) pair with a successful login in the last 30 days is exempt from the username lock, and from the IP lock unless the username is locked too. Wrong credentials and disabled/locked accounts count; infrastructure errors do not.
    - Client authentication (`client_secret_basic`/`client_secret_post` at the token, introspection and revocation endpoints): per (client IP, client_id) 10 wrong secrets (`invalid_client` for a registered client that allows the presented method) in 5 min lock that pair for 5 min. A throttled request gets `429`, `Retry-After: <seconds>`, `Cache-Control: no-store` and `{"error":"temporarily_unavailable","error_description":"..."}` (not an RFC 6749 error code; how each client library reacts to it is unverified). A secret that already authenticated the client since the last restart passes the lock, so once a client has authenticated after a restart, other callers cannot lock it out (before that, failures from its own source IP can). Until then at most 10 attempts per (IP, client_id) run at once. Unknown client ids are never tracked. Other client-authentication errors keep Spring Authorization Server's default (401 `invalid_client`, else 400).
-   - Per client_id over all sources: 50 such failures in 5 min put the client into strict mode for 5 min: each tracked source gets one attempt at a time, and a source that already has a failure is rejected (`429`) until its window ends, without a lock (overflow keys keep their own bound). A known secret is always admitted, but a shared source (NAT, the claude.ai egress) that carries someone else's failure is rejected for the rest of that window if the client has not authenticated since the last restart. It cuts guesses per real network about tenfold; it does not stop a caller who can forge the IP header (#133). Successes do not reset this count.
-   - The client IP is `CF-Connecting-IP` (set by Cloudflare for tunnel traffic), else the remote address (which Tomcat's RemoteIpValve may take from `X-Forwarded-For`). Both are forgeable by anything that reaches the pod without passing Cloudflare, i.e. from inside the cluster (accepted, infrastructure docs/060 §10). Such a caller can rotate the per-IP keys and so is not stopped by strict mode either; only the username key does not depend on the IP. A trusted-proxy definition (only honour the header from the tunnel) is a follow-up (#133); it needs NetworkPolicies (homelab#127) or an edge-added secret header.
+   - Per client_id over all sources: 50 such failures in 5 min put the client into strict mode for 5 min: each tracked source gets one attempt at a time, and a source that already has a failure is rejected (`429`) until its window ends, without a lock (overflow keys keep their own bound). A known secret is always admitted, but a shared source (NAT, the claude.ai egress) that carries someone else's failure is rejected for the rest of that window if the client has not authenticated since the last restart. It cuts guesses per real network about tenfold; it does not limit a caller that sets the IP header itself (see "Client IP" below). Successes do not reset this count.
+   - **Client IP** (throttle and login events): `CF-Connecting-IP` (set by Cloudflare for tunnel traffic), else the remote address, which Tomcat's RemoteIpValve may take from `X-Forwarded-For`. The service does not check who set these headers. They are trusted only from the callers that the NetworkPolicy `apps/auth-service` admits to :8080 (live since 2026-12-22, homelab#444, #133): cloudflared, furchert-ch, device-service, data-service, mcp-hub and club-mcp. Such a caller could set the headers itself, and then the per-IP keys do not limit it; this is accepted (#133). The username key does not depend on the IP. `server.tomcat.remoteip.internal-proxies` stays at its default. A new in-cluster caller needs an entry in the policy (limits and checks: infrastructure `DEPLOYMENT.md` "auth-service NetworkPolicy").
    - A success resets the count but never lifts an active lock. For tracked keys, failures plus attempts in flight never exceed the threshold (a known network is still bounded by attempts in flight). When a table is full of active entries (not reachable by guessing on this hardware), a new key is counted on one of 256 overflow keys chosen by its secret-salted hash. An overflow key never locks: it allows the kind's threshold of failures per 60 s window and as many attempts in flight, then rejects fast (`429` or `/login?throttled`, Retry-After at most 60 s); a success never resets it. A flood on one overflow key cannot reject a new key on another. Nothing sleeps on a request thread. Every minute the service logs how many attempts were rejected (counts only).
    - Counters live in memory: a pod restart clears every lock, the known-good list and the client fingerprints. Rejected attempts publish no authentication event, so they produce no login event for data-service.
    - The Cloudflare edge rate-limit rule (spec 080 §4.7, D32) stays in place: the in-app throttle bounds guessing, not total bcrypt CPU under IP rotation.
