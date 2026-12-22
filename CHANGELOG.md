@@ -4,6 +4,7 @@
 
 ### Security
 
+- The per-IP limit of the failed-attempt throttle on `POST /login` is 8 failures in 15 minutes instead of 20 (#135); the lock stays 15 minutes and the username limit stays 10. After 8 failed logins from one network, only users who logged in from it in the last 30 days can still log in there for the next 15 minutes. `APP_LOGIN_THROTTLE_IP_MAX_FAILURES` overrides the value.
 - Spring Boot 4.2.1, which manages Tomcat 11.0.30 (CVE-2026-118028, #185, #186); the temporary `tomcat.version` override is gone.
 - The admin API (`/api/v1/**`) accepts only access tokens issued to `furchert-ch`, `device-service` or `data-service` (`aud` allowlist, #153); tokens of other clients answer `401`. `/userinfo` is unchanged. Interim step until #101.
 - Admin API error responses no longer echo request input (#151): `error` is a constant text per case (for example `username already in use`, `unknown user`, `client id not available`), and `details` names the request field (`INTERFACES.md` §4 "Error messages"). Any other rejected argument answers `invalid request`. Clients that matched the old texts must switch to the status code and the `details` key; furchert-ch never did.
