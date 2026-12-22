@@ -549,21 +549,26 @@ spring:
         jwt:
           issuer-uri: https://auth.furchert.ch
           jwk-set-uri: http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks
+          audiences: https://device.furchert.ch   # the service's own name (§1 "Access Token Audience"), never a client id
 ```
 
 **Important:** For cluster-internal services, use the internal JWKS URI (`http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks`) to avoid external network calls. The public URL (`https://auth.furchert.ch/oauth2/jwks`) can also be used but adds latency.
 
-**Reject ID tokens.** The YAML above only configures Spring's default validators (signature, `exp`/`nbf`, `iss`), and those accept an ID token as well. ID tokens are signed with the same key and carry `role`. Register a validator that refuses tokens with an `azp` claim, as auth-service does for its own API (`AuthorizationServerConfig#jwtDecoder`):
+**Reject ID tokens.** The YAML above only configures Spring's default validators (signature, `exp`/`nbf`, `iss`) and the audience check. A client's ID token never carries a service name, but keep a second barrier: the default validators alone accept an ID token as well. ID tokens are signed with the same key and carry `role`. Register a validator that refuses tokens with an `azp` claim, as auth-service does for its own API (`AuthorizationServerConfig#jwtDecoder`). A `JwtDecoder` bean of your own replaces Boot's, so it must check the audience itself:
 
 ```java
 @Bean
 JwtDecoder jwtDecoder(@Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
-                      @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer) {
+                      @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer,
+                      @Value("${spring.security.oauth2.resourceserver.jwt.audiences}") String audience) {
     NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri).build();
     OAuth2TokenValidator<Jwt> noIdTokens = jwt -> jwt.hasClaim("azp")
             ? OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token", "ID tokens are not accepted", null))
             : OAuth2TokenValidatorResult.success();
-    decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(new JwtIssuerValidator(issuer), noIdTokens));
+    OAuth2TokenValidator<Jwt> ownAudience = new JwtClaimValidator<List<String>>("aud",
+            aud -> aud != null && aud.contains(audience));
+    decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(
+            new JwtIssuerValidator(issuer), ownAudience, noIdTokens));
     return decoder;
 }
 ```
@@ -578,7 +583,7 @@ For services not using Spring Security, implement JWT validation using the JWKS:
 4. Verify the token signature
 5. Validate claims:
    - `iss` = `https://auth.furchert.ch`
-   - `aud` = your client ID
+   - `aud` contains your service's own name (§1 "Access Token Audience"); it can be a string or an array. Do not check for a client id.
    - `exp` > current time
    - no `azp` claim. Only ID tokens carry it; never accept an ID token as a bearer token.
 
