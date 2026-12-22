@@ -104,6 +104,11 @@ final class PasskeyFlow {
 
     private ResultActions postJson(MockHttpSession session, String path, String body) throws Exception {
         return mockMvc.perform(post(path).session(session).with(csrf())
-                .contentType(MediaType.APPLICATION_JSON).content(body));
+                .contentType(MediaType.APPLICATION_JSON).content(body)
+                // As a browser's session cookie: only then does the session fixation protection run.
+                .with(request -> {
+                    request.setRequestedSessionId(session.getId());
+                    return request;
+                }));
     }
 }
