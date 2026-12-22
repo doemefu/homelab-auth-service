@@ -171,20 +171,40 @@ local login. The former `n8n` client was removed by Flyway V9.
 
 ### LiteLLM
 
-Configure LiteLLM's OIDC integration:
+LiteLLM reads its SSO settings from environment variables only, not from its config file. The deployed values
+are in doemefu/homelab `cluster/apps/litellm/deployment.yaml`:
 
 ```yaml
-# In your LiteLLM config
-sso:
-  provider: oidc
-  oidc:
-    issuer: https://auth.furchert.ch
-    client_id: litellm
-    client_secret: <plaintext-secret>
-    redirect_uri: https://ai.furchert.ch/sso/callback
-    scopes: ["openid", "profile", "email"]
-    use_pkce: true
+env:
+  - name: GENERIC_CLIENT_ID
+    value: "litellm"
+  - name: GENERIC_CLIENT_SECRET            # plaintext secret, from the Secret litellm-secrets
+    valueFrom:
+      secretKeyRef:
+        name: litellm-secrets
+        key: LITELLM_OIDC_CLIENT_SECRET
+  - name: GENERIC_AUTHORIZATION_ENDPOINT
+    value: "https://auth.furchert.ch/oauth2/authorize"
+  - name: GENERIC_TOKEN_ENDPOINT
+    value: "https://auth.furchert.ch/oauth2/token"
+  - name: GENERIC_USERINFO_ENDPOINT
+    value: "https://auth.furchert.ch/userinfo"
+  - name: PROXY_BASE_URL                   # makes the redirect URI https://ai.furchert.ch/sso/callback
+    value: "https://ai.furchert.ch"
+  - name: GENERIC_CLIENT_USE_PKCE          # PKCE is required for every authorization_code client
+    value: "true"
+  - name: GENERIC_ROLE_MAPPINGS_GROUP_CLAIM
+    value: "role"
+  - name: GENERIC_ROLE_MAPPINGS_ROLES
+    value: "{'proxy_admin': ['ADMIN']}"
+  - name: GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE
+    value: "internal_user_viewer"
 ```
+
+Role mapping (doemefu/homelab#303): at every SSO login LiteLLM reads the `role` claim from `/userinfo` and
+stores the mapped role: `ADMIN` becomes `proxy_admin`, everyone else `internal_user_viewer`. Add or remove the
+three `GENERIC_ROLE_MAPPINGS_*` variables together; an incomplete or malformed set can
+break every LiteLLM SSO login.
 
 ### device-service (Spring Boot)
 
@@ -545,8 +565,10 @@ For services not using Spring Security, implement JWT validation using the JWKS:
 
 ### Base URL
 
-- **Production:** `https://auth.furchert.ch/api/v1`
 - **Cluster-internal:** `http://auth-service.apps.svc.cluster.local:8080/api/v1`
+- **From a workstation:** `kubectl -n apps port-forward svc/auth-service 18080:8080`, then `http://localhost:18080/api/v1`
+
+There is no public base URL: the Cloudflare Tunnel answers `404` for `/api/v1/*`, the Swagger UI and the OpenAPI documents on the public hostname (doemefu/homelab#306).
 
 ### Authentication
 
@@ -614,13 +636,10 @@ See [OVERVIEW.md](./OVERVIEW.md#accessible-urls--apis) for the complete API refe
 
 ### OpenAPI Specification
 
-```bash
-# Download OpenAPI spec
-curl -s https://auth.furchert.ch/api-docs > openapi.json
-
-# Or cluster-internal
-curl -s http://auth-service.apps.svc.cluster.local:8080/api-docs > openapi.json
-```
+The OpenAPI JSON (`/api-docs`) and the Swagger UI (`/swagger-ui.html`) need a form-login session and are
+in-cluster only. From a workstation, start the port-forward from "Base URL" and open
+`http://localhost:18080/swagger-ui.html` in a browser; after the login, `http://localhost:18080/api-docs`
+returns the JSON.
 
 ---
 
@@ -766,8 +785,8 @@ part of the public OIDC surface.
 
 ### Admin API — Device Client Lifecycle
 
-**Base URL:** `https://auth.furchert.ch/api/v1/clients`
-(cluster-internal: `http://auth-service.apps.svc.cluster.local:8080/api/v1/clients`)
+**Base URL:** `http://auth-service.apps.svc.cluster.local:8080/api/v1/clients`
+(in-cluster only; port-forward from a workstation: §4 "Base URL")
 
 **Authorization:** a JWT with role `ADMIN`, **or** a client token carrying the
 `clients:admin` scope (this is how `device-service` calls it service-to-service).

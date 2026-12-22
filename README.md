@@ -52,8 +52,8 @@ Push to `main` branch — **Flux CD handles everything automatically**.
 | `https://auth.furchert.ch/oauth2/token` | Token Endpoint |
 | `https://auth.furchert.ch/oauth2/jwks` | JWKS (Public Keys) |
 | `https://auth.furchert.ch/userinfo` | UserInfo Endpoint |
-| `https://auth.furchert.ch/api/v1/users` | User CRUD API (Admin) |
-| `https://auth.furchert.ch/api/v1/clients` | IoT device client API (Admin) |
+| `http://auth-service.apps.svc.cluster.local:8080/api/v1/users` | User CRUD API (Admin), in-cluster only |
+| `http://auth-service.apps.svc.cluster.local:8080/api/v1/clients` | IoT device client API (Admin), in-cluster only |
 
 ---
 
