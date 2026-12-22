@@ -337,6 +337,16 @@ SQL
 ```
 Afterwards `grafana` and `homeassistant` are no longer reserved usernames.
 
+### Removed localhost redirect URIs of device-service (#106)
+
+Flyway V12 removes the `localhost` entries from the existing `device-service` row when the release starts. Nothing to
+run by hand. Read-only check after the rollout (expected: only `https://device.furchert.ch` URIs):
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc \
+  "SELECT redirect_uris, post_logout_redirect_uris FROM oauth2_registered_client WHERE client_id = 'device-service'"
+```
+Reverting the release does not put the entries back; that needs a new migration.
+
 ### Check usernames against client ids
 
 Read-only; prints client ids and counts only, never usernames (#143). Names are compared like the service does:
