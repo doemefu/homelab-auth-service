@@ -169,6 +169,13 @@ app:
   password:
     bcrypt-strength: ${APP_PASSWORD_BCRYPT_STRENGTH:12}
 
+  # Passkeys as second factor (#108, docs/SPEC-passkey-second-factor.md). Nothing uses these settings yet.
+  # Changing rp-id invalidates every registered passkey.
+  passkey:
+    enabled: ${PASSKEY_ENABLED:false}
+    rp-id: auth.furchert.ch
+    allowed-origins: [ https://auth.furchert.ch ]
+
 management:
   endpoints:
     web:
