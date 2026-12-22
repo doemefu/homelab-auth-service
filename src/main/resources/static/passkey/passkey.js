@@ -32,8 +32,9 @@
     });
   }
 
-  async function sessionEnded(response) {
-    if (response.status === 401) {
+  /** Without a session the CSRF check answers first, with 403. */
+  function sessionEnded(response) {
+    if (response.status === 401 || response.status === 403) {
       throw new UserError("Your session has ended. Reload the page and sign in again.");
     }
   }
@@ -62,7 +63,7 @@
   /** Confirms with a registered passkey and returns the address to go to next. */
   async function confirmPasskey() {
     const optionsResponse = await send("POST", "/webauthn/authenticate/options");
-    await sessionEnded(optionsResponse);
+    sessionEnded(optionsResponse);
     if (!optionsResponse.ok) {
       throw new UserError("The confirmation could not be started. Reload the page and try again.");
     }
@@ -83,6 +84,10 @@
         userHandle: source.userHandle ? encode(source.userHandle) : undefined,
       },
     });
+    // Here 401 is the answer to a refused passkey.
+    if (response.status !== 401) {
+      sessionEnded(response);
+    }
     if (!response.ok) {
       throw new UserError("The passkey was not accepted. Try again.");
     }
@@ -90,7 +95,7 @@
   }
 
   async function refusal(response) {
-    await sessionEnded(response);
+    sessionEnded(response);
     if (response.ok) {
       return;
     }
@@ -144,11 +149,11 @@
     const path = `/account/passkeys/${button.dataset.id}`;
     let response = await send("DELETE", path);
     if (response.status === 403) {
-      // No confirmation in the last 10 minutes.
+      // No confirmation in the last 10 minutes, or no session: then the confirmation says so.
       await confirmPasskey();
       response = await send("DELETE", path);
     }
-    await sessionEnded(response);
+    sessionEnded(response);
     if (!response.ok) {
       throw new UserError("The passkey could not be removed. Reload the page and try again.");
     }

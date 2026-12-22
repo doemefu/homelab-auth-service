@@ -68,6 +68,13 @@ public class OidcClientProperties {
         private boolean restrictToAllowedUsers = false;
         /** Exact, case-sensitive usernames; a comma-separated env value binds to this list. */
         private List<String> allowedUsers = new ArrayList<>();
+        /**
+         * true = user tokens only for grants made with password and passkey (#108,
+         * {@link ch.furchert.homelab.auth.security.PasskeyRequirement}). Read at every request, never stored.
+         */
+        private boolean requirePasskey = false;
+        /** With requirePasskey: a grant ends this long after its passkey confirmation. Null = no end date. */
+        private Duration passkeyGrantMaxAge;
     }
 
     /**

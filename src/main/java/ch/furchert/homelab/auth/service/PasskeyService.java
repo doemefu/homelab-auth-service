@@ -71,8 +71,18 @@ public class PasskeyService {
         if (code == null || !enrolmentCodes.isOpen(user.getName(), code)) {
             throw codeRefused();
         }
-        return relyingParty.createPublicKeyCredentialCreationOptions(
-                new ImmutablePublicKeyCredentialCreationOptionsRequest(user));
+        var request = new ImmutablePublicKeyCredentialCreationOptionsRequest(user);
+        try {
+            return relyingParty.createPublicKeyCredentialCreationOptions(request);
+        } catch (DataIntegrityViolationException e) {
+            // The first request of a user inserts the user entity, and a simultaneous one was faster: it exists now.
+            try {
+                return relyingParty.createPublicKeyCredentialCreationOptions(request);
+            } catch (DataIntegrityViolationException again) {
+                // For example a user deleted meanwhile. Not passed on: the database message contains the username.
+                throw registrationRefused("user-entity-conflict");
+            }
+        }
     }
 
     /**

@@ -181,6 +181,27 @@ class PasskeyEnrolmentIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void parallelFirstRequestsOfAUserAllGetOptions() throws Exception {
+        String code = flow.enrolmentCode(USER);
+        List<Callable<Integer>> requests = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            MockHttpSession own = flow.login(USER);
+            requests.add(() -> flow.creationOptions(own, code).andReturn().getResponse().getStatus());
+        }
+
+        List<Integer> statuses = new ArrayList<>();
+        try (ExecutorService executor = Executors.newFixedThreadPool(requests.size())) {
+            for (Future<Integer> result : executor.invokeAll(requests)) {
+                statuses.add(result.get());
+            }
+        }
+
+        assertThat(statuses).containsOnly(200);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM user_entities WHERE name = ?", Integer.class, USER))
+                .isEqualTo(1);
+    }
+
+    @Test
     void usingACodeDeletesOldOnes() throws Exception {
         flow.enrolmentCode(OTHER);
         jdbc.update("UPDATE passkey_enrolment_codes SET created_at = now() - interval '25 hours' WHERE username = ?", OTHER);
