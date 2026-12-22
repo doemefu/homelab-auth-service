@@ -479,6 +479,98 @@ SQL
 The infrastructure incident runbook (`homelab` repository, `DEPLOYMENT.md`) carries the
 same SQL and the other levels of spec 080 §4.6.
 
+### Passkey for claude-mcp-hub (#108)
+
+Design and reasons: `docs/SPEC-passkey-second-factor.md`. Both switches are plain values in `k8s/deployment.yaml` of
+this repository, under `env` of the container, and change by pull request; no playbook is involved. Every step is an
+owner action or needs the owner's go. `<username>` is the stored auth-service username.
+
+| Switch | Effect of `"true"` |
+|---|---|
+| `PASSKEY_ENABLED` | The pages `/account/passkeys` and `/login/passkey` exist. No sign-in changes |
+| `CLAUDE_MCP_HUB_REQUIRE_PASSKEY` | `claude-mcp-hub` gets codes and tokens only after a passkey confirmation |
+
+**The order is binding:** pages on, two independent passkeys registered and tested, then the requirement. Off in
+reverse: first the requirement, then the pages. With the requirement on and the pages off, the hub is refused.
+
+**1. Switch the pages on.** Merge this entry (with the quotes) and wait for the rollout:
+```yaml
+            - name: PASSKEY_ENABLED
+              value: "true"
+```
+The new pod starts with no sessions, so signed-in users sign in again. Then run the check below; it must still say
+`none`.
+
+**Check after every change of a switch:**
+```bash
+kubectl -n apps get pods -l app=auth-service   # one pod, small AGE, READY 1/1
+kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep -i passkey
+# expected before step 4: Clients that require a passkey: none
+# expected after step 4:  Clients that require a passkey: claude-mcp-hub
+# not expected: Passkey feature is off despite app.passkey.enabled=true: ...
+# not expected: Passkeys are off, so every user sign-in of these clients is refused: ...
+```
+- `none` after step 4: the entry is missing or its name is misspelled, and the requirement is **not** active.
+- A value that is not a boolean, an empty one included, stops the start-up. The new pod does not become ready, its log
+  names the property (`app.passkey.enabled` or `require-passkey`), and the old pod keeps serving. Correct the value or
+  revert the pull request.
+
+**2. Register a passkey.** Each one needs its own enrolment code. The statement prints the code once; it is valid for
+15 minutes, for this user, for one passkey:
+```bash
+kubectl -n apps exec -i postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -v ON_ERROR_STOP=1 -tA <<'SQL'
+WITH c AS MATERIALIZED (SELECT gen_random_uuid()::text AS code),
+     i AS (INSERT INTO passkey_enrolment_codes (username, code_hash, expires_at)
+           SELECT '<username>', encode(sha256(convert_to(code, 'UTF8')), 'hex'), now() + interval '15 minutes' FROM c)
+SELECT code FROM c;
+SQL
+```
+Open `https://auth.furchert.ch/account/passkeys`, sign in, enter the code and a name, press "Register passkey". Then
+press "Test passkey" and choose the new one in the browser's dialog. A cancelled dialog does not use up the code.
+
+Repeat with a new code for the second passkey. It must be **independent** of the first: devices that share one
+synchronised key store count as one. Recommended: one synchronised key store and one hardware security key that is kept
+elsewhere.
+
+**3. Count the passkeys.** Do not go on below 2:
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc "SELECT count(*) FROM user_credentials c JOIN user_entities e ON e.id = c.user_entity_user_id WHERE e.name = '<username>'"
+```
+
+**4. Switch the requirement on.** Merge this entry, wait for the rollout and run the check of step 1:
+```yaml
+            - name: CLAUDE_MCP_HUB_REQUIRE_PASSKEY
+              value: "true"
+```
+Grants from before the switch-on are refused at their next refresh. To end them for good, run "Revoke the
+authorizations and the consent" in "Enable or change the claude-mcp-hub client". Then connect the application again
+(password, passkey, consent) and check that a hub tool answers. Sign in to one other application and check that it does
+not ask for a passkey.
+
+From then on a grant ends 90 days after its passkey confirmation, also when it is in regular use. The application then
+asks for a new sign-in.
+
+**Lost passkey.** The order matters: a running session keeps a confirmation it already has.
+
+1. Remove it. If another passkey is left, press "Remove" next to the lost one on
+   `https://auth.furchert.ch/account/passkeys` and confirm with the one that is left. If all are lost:
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -c "DELETE FROM user_entities WHERE name = '<username>'"
+# expected: DELETE 1
+```
+2. End all sessions, of every user: `kubectl -n apps delete pod -l app=auth-service` (see "Restart service").
+3. Run "Revoke the authorizations and the consent" for `claude-mcp-hub`. Access tokens already issued stay valid for at
+   most 10 minutes; the hub's kill switch (spec 080 §4.6 L2) is faster.
+4. Register the replacement as in step 2 above, count again, and connect the application again.
+
+This never switches the requirement off. After a database restore, check the list: it holds the passkeys of the time of
+the dump.
+
+**Rollback.** Set `CLAUDE_MCP_HUB_REQUIRE_PASSKEY` to `"false"` by pull request and check for `none`. Grants from before
+the switch-on work again if they were not revoked and their refresh token is not older than 7 days. The passkeys stay
+registered. Do not roll back to an image from before the requirement existed: it ignores the switch. A revert of the
+code keeps `src/main/resources/db/migration/V13__passkeys.sql`.
+
 ### Remove or rename the claude-mcp-hub client (also before reverting #107)
 
 Required before reverting #107, deploying an older auth-service image, or removing or
@@ -763,6 +855,8 @@ SQL
 | `LITELLM_CLIENT_SECRET` | `homelab-auth-secrets` | Yes | LiteLLM OIDC client secret |
 | `CLAUDE_MCP_HUB_CLIENT_SECRET` | `homelab-auth-secrets` (`claude-mcp-hub-client-secret`) | No | `claude-mcp-hub` client secret, `{bcrypt}` cost 10; blank = client not seeded |
 | `CLAUDE_MCP_HUB_ALLOWED_USERS` | `homelab-auth-secrets` (`claude-mcp-hub-allowed-users`) | No | Usernames allowed to use `claude-mcp-hub`, comma-separated, exact spelling; empty = everyone rejected |
+| `PASSKEY_ENABLED` | Config | No | `true` = passkey pages exist (#108); default `false`; a value that is not a boolean, an empty one included, stops the start-up |
+| `CLAUDE_MCP_HUB_REQUIRE_PASSKEY` | Config | No | `true` = `claude-mcp-hub` requires a passkey (#108); needs `PASSKEY_ENABLED`, otherwise the client is refused; default `false`; same rule for a wrong value |
 | `CLAUDE_CLUB_MCP_CLIENT_SECRET` | `homelab-auth-secrets` (`claude-club-mcp-client-secret`) | No | `claude-club-mcp` client secret, `{bcrypt}` cost 10; blank = client not seeded |
 | `CLAUDE_CLUB_MCP_ALLOWED_USERS` | `homelab-auth-secrets` (`claude-club-mcp-allowed-users`) | No | Usernames allowed to use `claude-club-mcp`, comma-separated, exact spelling; empty = everyone rejected |
 | `APP_JWT_KEY_ID` | Config | No | JWK `kid` of the signing key (default `auth-service-v1`); bump on every key rotation, never blank |

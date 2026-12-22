@@ -448,6 +448,20 @@ characters).
 
 Tokens of this client are intended for the MCP hub only.
 
+**Passkey (#108).** Off by default (`CLAUDE_MCP_HUB_REQUIRE_PASSKEY`, needs `PASSKEY_ENABLED`; both are plain values in
+`k8s/deployment.yaml`, not Secret keys). Requests, redirects, error formats and tokens keep their shape. While on:
+
+| Step | Behaviour |
+|---|---|
+| Authorization request | After the password the user confirms with a passkey on `/login/passkey`, unless this session did so less than 10 minutes ago. A user without a passkey gets no code |
+| Code exchange, refresh | `400 invalid_grant` if the grant was made without a passkey confirmation or the confirmation is older than 90 days. The user has to authorize again. A refresh never asks for the passkey |
+| Requirement on, `PASSKEY_ENABLED` off | `403` at `/oauth2/authorize` for this client and `400 invalid_grant` at the token endpoint. Other clients are not affected |
+
+For another client used in the same browser session after a confirmation, `auth_time` in the ID token is the time of the
+confirmation, and a logout with an older `id_token_hint` can end on `/login?logout`. Users manage their passkeys on
+`https://auth.furchert.ch/account/passkeys`; the requests of that page are not a public API. Runbook: `DEPLOYMENT.md`
+"Passkey for claude-mcp-hub". Design: `docs/SPEC-passkey-second-factor.md`.
+
 **Configuration drift.** The registered-client row of `claude-mcp-hub` carries the client
 setting `settings.client.homelab.audience-bound`. While this setting is present, the
 identity provider issues codes and tokens for the client only if its `app.oidc.clients[]`

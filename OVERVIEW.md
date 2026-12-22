@@ -82,6 +82,7 @@ The admin API (`/api/v1/*`), the Swagger UI and the OpenAPI documents are intern
 | GET | `/userinfo` | Bearer token | OIDC UserInfo endpoint — returns user claims |
 | POST | `/connect/logout` | Session | RP-Initiated Logout — redirects to post-logout URL |
 | GET | `/login` | None | Login page — form-based authentication |
+| GET | `/account/passkeys`, `/login/passkey` | Session (form login) | Passkey management and confirmation pages; only while `PASSKEY_ENABLED` is true (#108) |
 
 ### User CRUD API (v1)
 
