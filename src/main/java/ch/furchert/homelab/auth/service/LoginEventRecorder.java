@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Inserts captured login events off the login path on one daemon thread with a bounded queue
  * (docs/060 §7.6). A full queue drops the event: telemetry must never fail or slow a login.
- * Drops and insert errors are logged at WARN (expected backpressure, not a Sentry-worthy ERROR),
+ * Drops and insert errors are logged at WARN (expected backpressure, not an ERROR),
  * rate-limited, and without IPs, usernames or user agents.
  */
 @Component

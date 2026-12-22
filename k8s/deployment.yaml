@@ -66,12 +66,6 @@ spec:
                   # We keep a dedicated key so LiteLLM can consume the same client secret in raw form
                   # from a different key without the Spring prefix.
                   key: litellm-client-secret-authservice
-            - name: SENTRY_DSN
-              valueFrom:
-                secretKeyRef:
-                  name: sentry-dsn
-                  key: dsn
-                  optional: true
             - name: FURCHERT_CH_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
