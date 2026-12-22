@@ -17,7 +17,8 @@ class FlywayMigrationTest extends AbstractIntegrationTest {
     JdbcTemplate jdbcTemplate;
 
     @ParameterizedTest
-    @ValueSource(strings = {"oauth2_authorization", "oauth2_authorization_consent", "oauth2_registered_client"})
+    @ValueSource(strings = {"oauth2_authorization", "oauth2_authorization_consent", "oauth2_registered_client",
+            "user_entities", "user_credentials", "passkey_enrolment_codes"})
     void tableExists(String tableName) {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM information_schema.tables " +

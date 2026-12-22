@@ -99,6 +99,12 @@
 			<artifactId>spring-boot-starter-oauth2-authorization-server</artifactId>
 		</dependency>
 
+		<!-- Passkeys (#108); version managed by the Spring Security BOM, brings webauthn4j-core -->
+		<dependency>
+			<groupId>org.springframework.security</groupId>
+			<artifactId>spring-security-webauthn</artifactId>
+		</dependency>
+
 		<!-- Thymeleaf for login form -->
 		<dependency>
 			<groupId>org.springframework.boot</groupId>

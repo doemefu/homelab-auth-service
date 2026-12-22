@@ -104,6 +104,15 @@ class MvcRequestErrorIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void cborIsNotOffered() throws Exception {
+        // #108: the WebAuthn library brings jackson-dataformat-cbor; Spring MVC would offer it on every endpoint.
+        mockMvc.perform(get("/api/v1/users").with(admin()).accept(MediaType.APPLICATION_CBOR))
+                .andExpect(status().isNotAcceptable());
+        mockMvc.perform(post("/api/v1/users").with(admin()).contentType(MediaType.APPLICATION_CBOR).content(new byte[] {(byte) 0xa0}))
+                .andExpect(status().isUnsupportedMediaType());
+    }
+
+    @Test
     void anonymousCallersStillGetTheSecurityChainAnswer() throws Exception {
         mockMvc.perform(get("/api/v1/" + UNKNOWN)).andExpect(status().isUnauthorized());
         mockMvc.perform(get("/.well-known/" + UNKNOWN)).andExpect(status().isFound());
