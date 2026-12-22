@@ -239,6 +239,20 @@ spring:
           jwk-set-uri: http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks
 ```
 
+The client accepts only the production redirect URI above (#106; existing rows: Flyway V12). A device-service
+running on `localhost` cannot use this client for its Swagger UI login; the live API docs are at
+`https://device.furchert.ch/swagger-ui.html`.
+
+### furchert-ch — redirect URIs
+
+| | Production | Local development |
+|---|---|---|
+| Redirect URI | `https://furchert.ch/api/auth/callback/furchert-ch` | `http://localhost:3000/api/auth/callback/furchert-ch` |
+| Post-logout redirect URI | `https://furchert.ch` | `http://localhost:3000` |
+
+The `localhost` entries are accepted (owner decision 2026-12-22, #106): there is a single developer, the client has a
+secret, and PKCE is mandatory. Move them to a separate development client if that changes.
+
 ### furchert-ch — service token for data-service (`netmon:read`)
 
 The `furchert-ch` client has `authorization_code` + `refresh_token` (dashboard SSO)

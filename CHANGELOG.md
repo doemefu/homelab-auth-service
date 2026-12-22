@@ -4,6 +4,7 @@
 
 ### Security
 
+- The `device-service` OIDC client no longer accepts `localhost` redirect URIs (#106): removed from the configuration, and Flyway V12 removes them from the existing row. The Swagger UI login of a locally running device-service no longer works against the production IdP; `https://device.furchert.ch` is unchanged. `furchert-ch` keeps its `localhost` entries (`INTERFACES.md` §2).
 - Spring Boot 4.2.1, which manages Tomcat 11.0.30 (CVE-2026-118028, #185, #186); the temporary `tomcat.version` override is gone.
 - The admin API (`/api/v1/**`) accepts only access tokens issued to `furchert-ch`, `device-service` or `data-service` (`aud` allowlist, #153); tokens of other clients answer `401`. `/userinfo` is unchanged. Interim step until #101.
 - Admin API error responses no longer echo request input (#151): `error` is a constant text per case (for example `username already in use`, `unknown user`, `client id not available`), and `details` names the request field (`INTERFACES.md` §4 "Error messages"). Any other rejected argument answers `invalid request`. Clients that matched the old texts must switch to the status code and the `details` key; furchert-ch never did.
