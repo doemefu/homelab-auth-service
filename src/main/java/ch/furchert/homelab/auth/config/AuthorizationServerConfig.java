@@ -69,8 +69,11 @@ import org.springframework.util.Assert;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 @Configuration
 @EnableConfigurationProperties(OidcClientProperties.class)
@@ -307,6 +310,8 @@ public class AuthorizationServerConfig {
      *   <li>audience-bound clients ({@code access-token-audience}): access tokens of user-driven
      *       grants get header {@code typ: at+jwt}, {@code aud} = [configured audience] and a
      *       {@code client_id} claim, and no {@code role} or {@code device_id} (docs/080 §4.2).</li>
+     *   <li>every other client: {@code aud} of access tokens = the client id plus the audiences of the
+     *       services the token is for ({@link #addServiceAudiences}, docs/054).</li>
      * </ul>
      * Tokens of any grant other than client_credentials whose authorized scopes contain a service scope
      * ({@link ServiceScopes}) are refused with {@code invalid_grant} (#143).
@@ -351,6 +356,9 @@ public class AuthorizationServerConfig {
                 context.getClaims().claim("client_id", clientId);
                 return; // no role, no device_id
             }
+            if (isAccessToken) {
+                addServiceAudiences(context);
+            }
 
             // role claim — only for user-driven grants (ROLE_* authorities). The login session and stored
             // authorizations keep the principal from sign-in, so the users row is checked on every token:
@@ -377,5 +385,32 @@ public class AuthorizationServerConfig {
                 context.getClaims().claim("device_id", context.getRegisteredClient().getClientId());
             }
         };
+    }
+
+    /**
+     * Adds the audiences of the services an access token is for (docs/054, #101): for client_credentials the ones
+     * mapped from the granted scopes, for user grants the client's {@code user-token-audiences}. The client id
+     * always stays the first value: services that still check it keep working, also after a rollback. A token
+     * without a mapped service keeps the framework default, {@code aud} = [client id].
+     */
+    private void addServiceAudiences(JwtEncodingContext context) {
+        AuthorizationGrantType grant = context.getAuthorizationGrantType();
+        String clientId = context.getRegisteredClient().getClientId();
+        Set<String> audiences = new LinkedHashSet<>();
+        audiences.add(clientId);
+        if (AuthorizationGrantType.CLIENT_CREDENTIALS.equals(grant)) {
+            context.getAuthorizedScopes().stream()
+                    .map(oidcClientProperties.getScopeAudiences()::get)
+                    .filter(Objects::nonNull)
+                    .forEach(audiences::add);
+        } else if (AuthorizationGrantType.AUTHORIZATION_CODE.equals(grant)
+                || AuthorizationGrantType.REFRESH_TOKEN.equals(grant)) {
+            oidcClientProperties.findClient(clientId)
+                    .ifPresent(client -> audiences.addAll(client.getUserTokenAudiences()));
+        }
+        if (audiences.size() > 1) {
+            // Mutable list on purpose, as for the audience-bound clients above: an immutable one breaks refresh.
+            context.getClaims().audience(new ArrayList<>(audiences));
+        }
     }
 }

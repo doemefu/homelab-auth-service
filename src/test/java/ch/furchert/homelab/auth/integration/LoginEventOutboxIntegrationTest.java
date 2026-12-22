@@ -285,6 +285,12 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void dataServiceTokenNamesTheAdminApi() throws Exception {
+        assertThat(AuthCodeFlow.audiences(AuthCodeFlow.payload(dataServiceToken())))
+                .containsExactly("data-service", AUTH_API);   // docs/054, #101
+    }
+
+    @Test
     void noTokenIsUnauthorized() throws Exception {
         mockMvc.perform(get("/api/v1/login-events")).andExpect(status().isUnauthorized());
     }
