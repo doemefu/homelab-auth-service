@@ -102,6 +102,18 @@ class LoginThrottleTest {
     }
 
     @Test
+    void defaultLimitsLockTheNetworkBeforeTheUsername() {
+        throttle = new LoginThrottle(new LoginThrottleProperties(), clock);
+        for (int i = 0; i < 8; i++) {
+            assertThat(login("owner", "203.0.113.1", Outcome.FAILURE)).isTrue();
+        }
+        Admission locked = throttle.acquireLogin("owner", "203.0.113.1");
+        assertThat(locked.admitted()).isFalse();
+        assertThat(locked.retryAfter()).isEqualTo(Duration.ofMinutes(15));
+        assertThat(throttle.acquireLogin("owner", "198.51.100.7").admitted()).isTrue();   // username still open
+    }
+
+    @Test
     void usernameMatchingIgnoresCaseAndSurroundingSpace() {
         for (int i = 0; i < 3; i++) {
             login(" Owner ", "203.0.113." + i, Outcome.FAILURE);
