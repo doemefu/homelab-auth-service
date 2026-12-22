@@ -5,7 +5,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.2.0</version>
+		<version>4.2.1</version>
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>ch.furchert.homelab</groupId>
@@ -30,9 +30,6 @@
 	</scm>
 	<properties>
 		<java.version>25</java.version>
-		<!-- Override the Tomcat version of the Spring Boot 4.2.0 BOM (11.0.27) for CVE-2026-118028, fixed in
-		     11.0.29. 11.0.30 is what Spring Boot 4.2.1 manages: remove this line with that bump (#186). -->
-		<tomcat.version>11.0.30</tomcat.version>
 	</properties>
 
 	<dependencyManagement>
