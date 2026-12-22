@@ -134,7 +134,7 @@ See [INTERFACES.md §2](./INTERFACES.md) for the payload and configuration.
 | Component | Version/Technology |
 |-----------|-------------------|
 | **Runtime** | Java 25 (Temurin) |
-| **Framework** | Spring Boot 4.2.0 |
+| **Framework** | Spring Boot 4.2.1 |
 | **Security** | Spring Security 7, Spring Authorization Server |
 | **OIDC** | OpenID Connect 1.0 |
 | **JWT** | RSA-2048 signed tokens |
