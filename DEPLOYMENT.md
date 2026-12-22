@@ -221,6 +221,14 @@ A fault in the token claims shows only at the first refresh, about 15 minutes af
 kubectl -n apps logs deploy/auth-service --since=30m | grep -c ERROR   # expect 0
 ```
 
+Read-only check of the audiences issued in the last 20 minutes (owner; prints client ids and audiences only, no
+token). Expected values: `INTERFACES.md` §1 "Access Token Audience":
+
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc \
+  "SELECT c.client_id, a.authorization_grant_type, substring(a.access_token_metadata from '\"aud\":\[[^]]*\]') AS aud, count(*) FROM oauth2_authorization a JOIN oauth2_registered_client c ON c.id = a.registered_client_id WHERE a.access_token_issued_at > now() - interval '20 minutes' GROUP BY 1, 2, 3 ORDER BY 1, 2"
+```
+
 If only sessions from the faulty release keep failing after a rollback, sign out and in again.
 
 ### Client secret not stored as {bcrypt}

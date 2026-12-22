@@ -89,6 +89,9 @@ class ServiceAudienceTokenTest extends AbstractIntegrationTest {
 
         OAuth2Authorization stored = authorizations.findByToken(access, OAuth2TokenType.ACCESS_TOKEN);
         assertThat(stored.getAccessToken().getClaims()).containsEntry("aud", expected);
+        // The expression of the runbook query in DEPLOYMENT.md "Service audiences".
+        assertThat(jdbc.queryForObject("SELECT substring(access_token_metadata from '\"aud\":\\[[^]]*\\]') "
+                + "FROM oauth2_authorization WHERE id = ?", String.class, stored.getId())).contains(expected);
         authorizations.save(stored);   // written from the deserialized form, read once more
         assertThat(authorizations.findById(stored.getId()).getAccessToken().getClaims()).containsEntry("aud", expected);
     }
