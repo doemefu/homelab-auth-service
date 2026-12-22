@@ -28,7 +28,7 @@ class ProductionYamlLoginThrottleTest {
         assertThat(p.getUser().getMaxFailures()).isEqualTo(10);
         assertThat(p.getUser().getWindow()).isEqualTo(Duration.ofMinutes(15));
         assertThat(p.getUser().getLockDuration()).isEqualTo(Duration.ofMinutes(5));
-        assertThat(p.getIp().getMaxFailures()).isEqualTo(20);
+        assertThat(p.getIp().getMaxFailures()).isEqualTo(8);
         assertThat(p.getIp().getWindow()).isEqualTo(Duration.ofMinutes(15));
         assertThat(p.getIp().getLockDuration()).isEqualTo(Duration.ofMinutes(15));
         assertThat(p.getClient().getMaxFailures()).isEqualTo(10);

@@ -617,13 +617,15 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
 - **Owner kept out right after a restart:** a restart (every merge) empties the known-network list, so a targeted
   attack on the owner's username can block new logins from every network for as long as it runs. Recovery: set
   the kill switch by pull request (the GitHub web UI needs no auth-service login), or raise
-  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` the same way.
+  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` (username lock) or `APP_LOGIN_THROTTLE_IP_MAX_FAILURES` (lock of one
+  network) the same way.
 - **Rollback:** `git revert` the merge commit on `main`; CI builds the image and Flux rolls it out.
 - **Live check:** the login form needs a session cookie and its CSRF token, and the Cloudflare edge rule allows 5
   requests per 10 s per IP, so space attempts at least 3 s apart. From the home network every failure also counts
-  for the home IP (20 per 15 min, then 15 min lock, and the known-good exemption does not lift an IP lock when the
-  username is locked too), so run such a test at most once per 15 minutes or from another network. Failed test
-  logins appear as login events in data-service.
+  for the home IP (8 per 15 min, then 15 min lock, and the known-good exemption does not lift an IP lock when the
+  username is locked too), so run such a test at most once per 15 minutes or from another network. From a network
+  that is not known for the username, quick failures lock the IP (8) before the username (10). Failed test logins
+  appear as login events in data-service.
 - The edge rule of spec 080 §4.7 (D32) stays; it bounds bcrypt CPU per source address, which the in-app throttle
   does not.
 
