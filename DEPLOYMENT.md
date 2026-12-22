@@ -209,10 +209,11 @@ A new scope on a client that is already in the database also needs a Flyway migr
 
 ### Service audiences: rollback floor (#101)
 
-**Once device-service or data-service requires its own audience, do not roll auth-service back behind the release that
-added `app.oidc.scope-audiences`, not even for an unrelated reason.** Older releases issue tokens without these
-audiences, and both services would answer every call with `401`. If it cannot be avoided, revert the audience change
-in device-service and data-service first. Until then a plain revert of the auth-service change is enough.
+**device-service and data-service require their own audience since 2026-12-22. Do not roll auth-service back behind the
+release that added `app.oidc.scope-audiences` (#199), not even for an unrelated reason.** Older releases issue tokens
+without these audiences, and both services would answer every call with `401`. If it cannot be avoided, revert the
+audience change in device-service and data-service first. The audience check of auth-service's own `/api/v1/**` can be
+reverted at any time.
 
 A fault in the token claims shows only at the first refresh, about 15 minutes after a sign-in. After a change to
 `aud`, sign in to `https://furchert.ch/dashboard/auth`, wait 20 minutes, reload the page, and check the log:

@@ -142,11 +142,11 @@ class McpClubTokenGateTest extends AbstractIntegrationTest {
         mockMvc.perform(get("/userinfo").header("Authorization", "Bearer " + t.accessToken()))
                 .andExpect(result -> assertThat(result.getResponse().getStatus()).isNotEqualTo(200));
         // Positive control: same claims re-signed with typ JWT reach the API (own record 200, admin API 403).
-        // typ JWT alone is not enough: the admin API also accepts only first-party audiences (#153).
+        // typ JWT alone is not enough: the admin API also requires its own audience (docs/054).
         mockMvc.perform(get("/api/v1/users/{id}", id).header("Authorization", "Bearer "
                         + flow.resign(t.accessToken(), "JWT")))
                 .andExpect(status().isUnauthorized());
-        String control = flow.resign(t.accessToken(), "JWT", "furchert-ch");
+        String control = flow.resign(t.accessToken(), "JWT", AUTH_API);
         mockMvc.perform(get("/api/v1/users/{id}", id).header("Authorization", "Bearer " + control))
                 .andExpect(status().isOk());
         mockMvc.perform(get("/api/v1/clients").header("Authorization", "Bearer " + control))
