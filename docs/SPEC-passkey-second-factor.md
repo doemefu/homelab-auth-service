@@ -2,7 +2,7 @@
 
 > Require a passkey (WebAuthn) in addition to the password when a user authorizes a client that is flagged for it. First and only flagged client: `claude-mcp-hub`. No other client changes behaviour.
 
-**Status:** Proposed (2026-12-22). No code exists yet; implementation starts after the owner has answered § 13.
+**Status:** Accepted (2026-12-22). Implementation follows § 11.
 **Issue:** [#108](https://github.com/doemefu/homelab-auth-service/issues/108)
 **Cross-references:**
 - `homelab` repository, `docs/080-mcp-hub.md` §4 — authorization contract of `claude-mcp-hub` (consent, token shape, revocation levers L1–L6)
@@ -50,7 +50,7 @@ app:
     clients:
       - client-id: claude-mcp-hub
         require-passkey: ${CLAUDE_MCP_HUB_REQUIRE_PASSKEY:false}
-        passkey-grant-max-age: 90d        # only if question Q2 is answered that way
+        passkey-grant-max-age: 90d
 ```
 
 For a client with `require-passkey: true`:
@@ -254,7 +254,7 @@ Differences from the upstream schema [S6]: foreign keys, `UNIQUE` on the name, `
 - **A refresh never asks for a passkey.** No user is present. E2 only checks that the grant was created with one.
 - **Grants from before the switch-on** therefore end at their next refresh; an access token already issued stays valid for at most 10 minutes. These grants are refused, not deleted: if the flag is switched off again within the 7 days, they work again. To end them for good, run the existing runbook "Revoke the authorizations and the consent" for `claude-mcp-hub` once, right after the switch-on.
 - **What Claude shows:** the go-live drill of the hub (2026-10-01) showed that Claude asks for a new login when a refresh is refused. After the runbook the consent page appears as well, because the consent row is gone. Removing the connector in Claude is not a revocation: it sends no request to auth-service (spec 080 §4.6).
-- **Optional end date (Q2):** `FACTOR_WEBAUTHN` carries the time of the confirmation. With `passkey-grant-max-age` set, E2 answers `invalid_grant` once the confirmation is older. Claude's access to the hub then **stops until the user signs in again with a passkey**. The value comes from configuration, so a change applies to existing grants too. Without the property there is no end date.
+- **End date (Q2):** `FACTOR_WEBAUTHN` carries the time of the confirmation. With `passkey-grant-max-age` set, E2 answers `invalid_grant` once the confirmation is older. Claude's access to the hub then **stops until the user signs in again with a passkey**. The value comes from configuration, so a change applies to existing grants too. Without the property there is no end date.
 
 ## 9. Switch, misconfiguration and emergency exit
 
@@ -314,7 +314,7 @@ The order is binding, and reverts go in reverse order. Up to PR 3 nothing change
 | PR | Content | Visible effect | Rollback |
 |---|---|---|---|
 | 1 | Dependency, Flyway migration (V13 or later), JDBC repositories, `app.passkey.*` with validation, software test authenticator, Jackson compatibility test | None | Revert the PR **but keep the migration file**. Without it the next migration with that number fails validation and stops the start-up (same rule as for V8 in `DEPLOYMENT.md`) |
-| 2 | Passkey chain, pages, enrolment codes, step-up provider, behind `app.passkey.enabled=false`; browser test (Q3) | None in production | Revert, or leave off |
+| 2 | Passkey chain, pages, enrolment codes, step-up provider, behind `app.passkey.enabled=false`; browser test (Q3). The registration controller removes the creation options from the session **before** it verifies, as the framework filter does, so that each challenge is used once; with a test | None in production | Revert, or leave off |
 | 3 | `require-passkey` with E1 and E2 (and the end date of Q2), flag off; gate tests for all clients. Starts after the first, additive step of the audience change (#101) is merged | None | Revert, or leave off |
 | 4 | `INTERFACES.md`, `DEPLOYMENT.md` runbooks (enrolment, switch-on, emergency exit), `CHANGELOG.md`; `PASSKEY_ENABLED=true` in `k8s/deployment.yaml` | The passkey pages exist | Set the value back to `false` |
 | 5 | `CLAUDE_MCP_HUB_REQUIRE_PASSKEY=true` in `k8s/deployment.yaml`. **Precondition:** two independent passkeys are registered (§ 5.2), recommended one synchronised key store and one hardware security key kept elsewhere | The hub requires a passkey | Set the value back to `false`; grants from before the switch-on work again unless they were revoked |
@@ -358,11 +358,11 @@ All tests run in CI.
 | **Production configuration** | `ProductionYaml…Test` classes: defaults are off; RP id and origin match the issuer |
 | **Browser test (Q3)** | Headless Chrome with a virtual authenticator through the DevTools protocol, as in Spring Security's own test [S11]: register, authorize the hub, cancel. The `ubuntu-latest` runner image ships Chrome and a matching ChromeDriver [S12]. Tagged, so that a local `./mvnw test` does not need a browser |
 
-## 13. Open questions for the owner
+## 13. Owner decisions (2026-12-22)
 
-| # | Question | Recommendation |
+| # | Question | Decision |
 |---|---|---|
-| Q1 | How is a registration authorised (§ 5.1)? | **Option A**, a one-time code created with cluster access, one per passkey. It is also the emergency exit, so there is only one mechanism to test |
+| Q1 | How is a registration authorised (§ 5.1)? | **Option A**, a one-time code created with cluster access, valid 15 minutes, one per passkey. It is also the emergency exit, so there is only one mechanism to test |
 | Q2 | Should a hub grant end some time after the passkey confirmation, even when in regular use (§ 8)? | **Yes, after 90 days.** Plainly: on that day Claude's access to mail and calendar through the hub stops, also for scheduled tasks, until the owner signs in again with a passkey. That is about four times a year. The alternative is no end date, as today |
 | Q3 | May `org.seleniumhq.selenium:selenium-java` be added as a **test-only** dependency (version managed by Spring Boot, 4.51.0)? | **Yes.** The software authenticator covers the server; only a browser test covers the script, the CSP and the pages together. Without it, these are checked by hand in § 11.1 |
 

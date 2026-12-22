@@ -26,4 +26,4 @@ The primary documentation files are located at the repository root:
 | **[DEVELOPMENT.md](./DEVELOPMENT.md)** | Extended development guide with detailed instructions |
 | **[PLAN.md](./PLAN.md)** | Implementation plan |
 | **[SPEC-iot-device-clients.md](./SPEC-iot-device-clients.md)** | Spec — IoT device OAuth2 clients |
-| **[SPEC-passkey-second-factor.md](./SPEC-passkey-second-factor.md)** | Spec (Proposed) — passkey as second factor per OAuth client |
+| **[SPEC-passkey-second-factor.md](./SPEC-passkey-second-factor.md)** | Spec (Accepted) — passkey as second factor per OAuth client |
