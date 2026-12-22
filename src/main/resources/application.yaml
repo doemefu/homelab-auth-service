@@ -124,6 +124,10 @@ app:
         # Empty or unset = every authorization request for this client is rejected.
         restrict-to-allowed-users: true
         allowed-users: "${CLAUDE_MCP_HUB_ALLOWED_USERS:}"
+        # Passkey in addition to the password (#108, docs/SPEC-passkey-second-factor.md §3). Needs app.passkey.enabled;
+        # without it every user grant of this client is refused. A grant ends 90 days after its confirmation.
+        require-passkey: ${CLAUDE_MCP_HUB_REQUIRE_PASSKEY:false}
+        passkey-grant-max-age: 90d
       - client-id: claude-club-mcp
         # claude.ai custom connector for the club-assistant MCP server (club-assistant D67). Same
         # shape and same OPTIONAL/fail-closed behaviour as claude-mcp-hub: a blank secret means the

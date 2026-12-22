@@ -9,6 +9,7 @@ import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
 import ch.furchert.homelab.auth.security.IdTokenRejectingValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.OidcUserInfoMapper;
+import ch.furchert.homelab.auth.security.PasskeyRequirement;
 import ch.furchert.homelab.auth.security.ResourceIndicatorPolicy;
 import ch.furchert.homelab.auth.security.ResourceIndicatorTokenRequestGuard;
 import ch.furchert.homelab.auth.security.RsaKeyProvider;
@@ -37,6 +38,7 @@ import org.springframework.security.config.annotation.web.configuration.OAuth2Au
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
@@ -98,7 +100,8 @@ public class AuthorizationServerConfig {
     @Order(1)
     public SecurityFilterChain authorizationServerSecurityFilterChain(HttpSecurity http, LoginThrottle loginThrottle,
                                                                       RegisteredClientRepository registeredClientRepository,
-                                                                      ClientSecretEncoder clientSecretEncoder) {
+                                                                      ClientSecretEncoder clientSecretEncoder,
+                                                                      PasskeyRequirement passkeyRequirement) {
         http
                 .securityMatcher("/oauth2/**", "/.well-known/**", "/userinfo", "/connect/**")
                 .oauth2AuthorizationServer(as -> as
@@ -140,7 +143,9 @@ public class AuthorizationServerConfig {
                                 .logoutEndpoint(logout -> logout.errorResponseHandler(oidcLogoutErrorResponseHandler()))
                         )
                 )
-                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(passkeyRequirement::appliesTo).access(passkeyRequirement::authorize)
+                        .anyRequest().authenticated())
                 .sessionManagement(session -> session
                         .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
                 )
@@ -149,6 +154,10 @@ public class AuthorizationServerConfig {
                                 new LoginUrlAuthenticationEntryPoint("/login"),
                                 new MediaTypeRequestMatcher(MediaType.TEXT_HTML)
                         )
+                        // Only the passkey rule above reports this factor; the request is saved and runs again.
+                        .defaultDeniedHandlerForMissingAuthority(
+                                (request, response, denied) -> response.sendRedirect("/login/passkey"),
+                                FactorGrantedAuthority.WEBAUTHN_AUTHORITY)
                 );
 
         return http.build();
@@ -314,11 +323,13 @@ public class AuthorizationServerConfig {
      *       services the token is for ({@link #addServiceAudiences}, docs/054).</li>
      * </ul>
      * Tokens of any grant other than client_credentials whose authorized scopes contain a service scope
-     * ({@link ServiceScopes}) are refused with {@code invalid_grant} (#143).
+     * ({@link ServiceScopes}) are refused with {@code invalid_grant} (#143), and so are user grants without a
+     * passkey confirmation for clients that require one ({@link PasskeyRequirement}, #108).
      */
     @Bean
     public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer(ClientKindLookup clientKindLookup,
-                                                                    UserRepository userRepository) {
+                                                                    UserRepository userRepository,
+                                                                    PasskeyRequirement passkeyRequirement) {
         return context -> {
             boolean isAccessToken = OAuth2TokenType.ACCESS_TOKEN.equals(context.getTokenType());
             boolean isIdToken = "id_token".equals(context.getTokenType().getValue());
@@ -331,6 +342,7 @@ public class AuthorizationServerConfig {
                 throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
                         "This scope is only available to client_credentials", null));
             }
+            passkeyRequirement.check(context);
 
             // Audience-bound clients (docs/080 §4.2): tokens for one resource server only. Limited to
             // user-driven grants, so a device client that happens to share the client_id is unaffected.

@@ -76,6 +76,16 @@ class ProductionYamlClaudeMcpHubClientTest {
         assertThat(hub.getAllowedUsers()).containsExactly("owner-a", "owner-b");
     }
 
+    /** #108: the passkey requirement is off until one environment value switches it on. */
+    @Test
+    void passkeyRequirementIsOffByDefaultAndSwitchedByEnv() throws IOException {
+        Map<String, Object> env = existingSecrets();
+        assertThat(hub(env).isRequirePasskey()).isFalse();
+        assertThat(hub(env).getPasskeyGrantMaxAge()).isEqualTo(Duration.ofDays(90));
+        env.put("CLAUDE_MCP_HUB_REQUIRE_PASSKEY", "true");
+        assertThat(hub(env).isRequirePasskey()).isTrue();
+    }
+
     @Test
     void otherClientsKeepDefaults() throws IOException {
         StandardEnvironment environment = new StandardEnvironment();
@@ -84,6 +94,8 @@ class ProductionYamlClaudeMcpHubClientTest {
                 .load("y", new FileSystemResource("src/main/resources/application.yaml"))
                 .forEach(environment.getPropertySources()::addLast);
         OidcClientProperties oidc = Binder.get(environment).bind("app.oidc", OidcClientProperties.class).get();
+        assertThat(oidc.getClients()).filteredOn(c -> !"claude-mcp-hub".equals(c.getClientId()))
+                .noneMatch(OidcClientProperties.ClientDefinition::isRequirePasskey);
         oidc.getClients().stream().filter(c -> !List.of("claude-mcp-hub", "claude-club-mcp").contains(c.getClientId())).forEach(c -> {
             assertThat(c.getClientAuthenticationMethods()).as(c.getClientId()).containsExactly("client_secret_basic");
             assertThat(c.isRequireAuthorizationConsent()).as(c.getClientId()).isFalse();

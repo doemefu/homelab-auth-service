@@ -23,12 +23,17 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.util.TestSocketUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.File;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * #108: the passkey pages, their script and their Content-Security-Policy in headless Chrome with a virtual
@@ -43,6 +48,9 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
     // The allowed origin contains the port, so it has to be known before the context starts.
     private static final int PORT = TestSocketUtils.findAvailableTcpPort();
     private static final String BASE = "http://localhost:" + PORT;
+    private static final String APP = "browser-app";
+    private static final String APP_SECRET = "browser-app-secret";
+    private static final String CALLBACK = BASE + "/callback";
 
     @DynamicPropertySource
     static void passkeysOnLocalhost(DynamicPropertyRegistry registry) {
@@ -50,6 +58,13 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
         registry.add("app.passkey.enabled", () -> true);
         registry.add("app.passkey.rp-id", () -> "localhost");
         registry.add("app.passkey.allowed-origins", () -> BASE);
+        // An application that requires a passkey; its callback is an unknown path of this service (403).
+        registry.add("app.oidc.clients[8].client-id", () -> APP);
+        registry.add("app.oidc.clients[8].client-secret", () -> "{noop}" + APP_SECRET);
+        registry.add("app.oidc.clients[8].redirect-uris[0]", () -> CALLBACK);
+        registry.add("app.oidc.clients[8].scopes[0]", () -> "openid");
+        registry.add("app.oidc.clients[8].require-passkey", () -> true);
+        registry.add("app.oidc.clients[8].passkey-grant-max-age", () -> "90d");
     }
 
     @Autowired
@@ -58,6 +73,10 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
     UserRepository users;
     @Autowired
     PasswordEncoder passwordEncoder;
+    @Autowired
+    MockMvc mockMvc;
+    @Autowired
+    ObjectMapper objectMapper;
 
     private PasskeyFlow flow;
     private ChromeDriver driver;
@@ -86,9 +105,7 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
     void registerConfirmCancelAndRemove() {
         VirtualAuthenticator authenticator = driver.addVirtualAuthenticator(authenticator());
         driver.get(BASE + "/account/passkeys");
-        driver.findElement(By.id("username")).sendKeys(USER);
-        driver.findElement(By.id("password")).sendKeys(PasskeyFlow.PASSWORD);
-        driver.findElement(By.cssSelector("button[type=submit]")).click();
+        signIn();
         waitForText(By.id("none"), "No passkey is registered.");
 
         // A wrong code, then a cancelled dialog: the same code still works afterwards.
@@ -125,6 +142,46 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
         waitForText(By.id("status"), "The passkey is removed.");
         waitForText(By.id("none"), "No passkey is registered.");
 
+        // The session is gone, so is its CSRF token.
+        driver.manage().deleteAllCookies();
+        register("any", "Browser key");
+        waitForText(By.id("status"), "Your session has ended. Reload the page and sign in again.");
+
+        assertNoPolicyViolation();
+    }
+
+    /** From an application through sign-in, first registration and confirmation back to the application. */
+    @Test
+    void anApplicationThatRequiresAPasskeyGetsItsTokens() throws Exception {
+        driver.addVirtualAuthenticator(authenticator());
+        AuthCodeFlow.Pkce pkce = AuthCodeFlow.pkce();
+        driver.get(BASE + "/oauth2/authorize?response_type=code&scope=openid&state=browser&client_id=" + APP
+                + "&redirect_uri=" + URLEncoder.encode(CALLBACK, StandardCharsets.UTF_8)
+                + "&code_challenge=" + pkce.challenge() + "&code_challenge_method=S256");
+        signIn();
+        waiting().until(ExpectedConditions.urlToBe(BASE + "/login/passkey"));
+        assertThat(driver.findElement(By.id("none")).getText()).startsWith("No passkey is registered for your account.");
+
+        driver.findElement(By.linkText("Manage passkeys")).click();
+        waiting().until(ExpectedConditions.presenceOfElementLocated(By.id("register")));
+        register(flow.enrolmentCode(USER), "Browser key");
+        waitForText(By.id("status"), "The passkey is registered.");
+
+        driver.get(BASE + "/login/passkey");
+        assertThat(driver.findElement(By.className("card")).getText()).contains("needs a passkey in addition");
+        driver.findElement(By.id("confirm")).click();
+        waiting().until(ExpectedConditions.urlContains("/callback?"));
+        String url = driver.getCurrentUrl();
+        assertThat(AuthCodeFlow.param(url, "state")).isEqualTo("browser");
+
+        AuthCodeFlow tokens = new AuthCodeFlow(mockMvc, objectMapper, users, passwordEncoder, jdbc, null);
+        var body = tokens.json(tokens.exchangeBasic(APP, APP_SECRET, AuthCodeFlow.param(url, "code"), CALLBACK, pkce, null)
+                .andExpect(status().isOk()).andReturn());
+        tokens.refreshBasic(APP, APP_SECRET, body.get("refresh_token").asString(), null).andExpect(status().isOk());
+        assertNoPolicyViolation();
+    }
+
+    private void assertNoPolicyViolation() {
         assertThat(driver.manage().logs().get(LogType.BROWSER).getAll())
                 .noneMatch(entry -> entry.getMessage().contains("Content Security Policy"));
     }
@@ -132,6 +189,12 @@ class PasskeyBrowserTest extends AbstractIntegrationTest {
     private static VirtualAuthenticatorOptions authenticator() {
         return new VirtualAuthenticatorOptions().setTransport(VirtualAuthenticatorOptions.Transport.INTERNAL)
                 .setHasResidentKey(true).setHasUserVerification(true).setIsUserVerified(true);
+    }
+
+    private void signIn() {
+        driver.findElement(By.id("username")).sendKeys(USER);
+        driver.findElement(By.id("password")).sendKeys(PasskeyFlow.PASSWORD);
+        driver.findElement(By.cssSelector("button[type=submit]")).click();
     }
 
     private void register(String code, String name) {

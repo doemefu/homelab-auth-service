@@ -37,7 +37,7 @@ import java.util.HashSet;
 public class PasskeySecurityConfig {
 
     /** How long a passkey confirmation counts as fresh (spec §3.1, §4.1). */
-    static final Duration FRESH = Duration.ofMinutes(10);
+    public static final Duration FRESH = Duration.ofMinutes(10);
 
     /** No inline script or style; {@code form-action} is safe here because no form leads to a client. */
     static final String PASSKEY_PAGE_CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; "
