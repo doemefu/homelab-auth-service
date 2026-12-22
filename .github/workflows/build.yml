@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths-ignore: ['k8s/**']
+  # Manual rebuild; always builds an image, only on main (see build-and-push).
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
@@ -32,14 +34,44 @@ jobs:
       - name: Run tests
         run: ./mvnw verify
 
+  # Docs-only pushes run the tests but build no image, so Flux does not restart the service (#99).
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.filter.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare with the last successful run
+        id: filter
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An empty base (API error, no run yet) makes the script answer skip=false.
+          base="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml --branch main \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')" || base=""
+          python3 .github/scripts/image_build_needed.py "$base" "$GITHUB_SHA" \
+            | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
   build-and-push:
-    # Defence in depth: only main may push images (the trigger already is push to main only).
-    if: github.ref == 'refs/heads/main'
+    # Defence in depth: only main may push images. Only an explicit skip=true prevents the build; if
+    # the `changes` job fails, the image is built.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.verify.result == 'success'
+      && needs.changes.outputs.skip != 'true'
     runs-on: ubuntu-latest
     # Guards against the QEMU arm64 hang class (furchert-ch#41). Recent whole runs take 2-11 min;
     # keep the job timeout >= 5 min above the build step's own timeout below.
     timeout-minutes: 30
-    needs: verify
+    needs: [verify, changes]
     permissions:
       contents: read
       packages: write
