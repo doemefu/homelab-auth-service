@@ -61,8 +61,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * Only failures count. {@code max-failures} failures inside {@code window} lock the key for
  * {@code lock-duration}; attempts during a lock are rejected before any credential check and are not
  * counted, so a lock always ends. Only the username lock escalates (#155): each further lock doubles, up to
- * {@code user-lock-escalation.max-duration}, until a success or a quiet {@code reset-after} period; known
- * networks pass it whatever its length. A success resets the count but never lifts an active lock. For
+ * {@code user-lock-escalation.max-duration}, until a success or a quiet {@code reset-after} period. The time
+ * beyond {@code lock-duration} holds for unknown networks only; for a known network every rule works as if
+ * there were no escalation. A success resets the count but never lifts an active lock. For
  * attempts without an exemption, failures plus attempts in flight never exceed {@code max-failures}.
  * Keys are salted SHA-256 digests, so neither huge inputs nor plaintext usernames are kept and table
  * positions cannot be predicted. When a table is full of active entries, a new key is counted on one of
@@ -109,14 +110,24 @@ public class LoginThrottle {
     record Key(long a, long b, long c, long d) {
     }
 
-    /** {@code locks}: consecutive locks so far, remembered until {@code locksUntil}; always 0 for non-username keys. */
-    record Counter(int failures, int inFlight, long windowStart, long lockedUntil, int locks, long locksUntil) {
+    /**
+     * {@code lockedUntil}: end of the base lock, for everyone. The rest is 0 except for username keys:
+     * {@code extendedUntil} is the end of the escalated lock, for unknown networks only, and {@code locks} the
+     * number of consecutive locks, remembered until {@code locksUntil}.
+     */
+    record Counter(int failures, int inFlight, long windowStart, long lockedUntil, long extendedUntil, int locks,
+                   long locksUntil) {
         static Counter fresh(long now) {
-            return new Counter(0, 0, now, 0, 0, 0);
+            return new Counter(0, 0, now, 0, 0, 0, 0);
         }
 
         boolean lockedAt(long now) {
             return lockedUntil > now;
+        }
+
+        /** The lock as an unknown network sees it. */
+        long strangersLockedUntil() {
+            return Math.max(lockedUntil, extendedUntil);
         }
 
         int locksAt(long now) {
@@ -124,15 +135,15 @@ public class LoginThrottle {
         }
 
         boolean idleAt(long now) {
-            return failures == 0 && inFlight == 0 && !lockedAt(now) && locksAt(now) == 0;
+            return failures == 0 && inFlight == 0 && strangersLockedUntil() <= now && locksAt(now) == 0;
         }
 
         Counter restartedAt(long now) {
-            return new Counter(0, inFlight, now, 0, locks, locksUntil);
+            return new Counter(0, inFlight, now, 0, extendedUntil, locks, locksUntil);
         }
 
         Counter withOneMoreInFlight(long lockedUntil) {
-            return new Counter(failures, inFlight + 1, windowStart, lockedUntil, locks, locksUntil);
+            return new Counter(failures, inFlight + 1, windowStart, lockedUntil, extendedUntil, locks, locksUntil);
         }
     }
 
@@ -518,16 +529,17 @@ public class LoginThrottle {
             boolean locked = !overflowSlot && c.lockedAt(now);
             // Strict mode only tightens tracked per-source keys: an overflow shard is shared by bystanders.
             boolean full = c.failures() + c.inFlight() >= (strict && !overflowSlot ? 1 : max);
+            boolean lockedForStrangers = !overflowSlot && c.strangersLockedUntil() > now;
             boolean reject = switch (exemption) {
-                case NONE -> locked || full;
+                case NONE -> lockedForStrangers || full;
                 case LOCK -> c.inFlight() >= max;
                 case FULL -> false;
             };
             if (reject) {
-                boolean lockedReject = locked && exemption == Exemption.NONE;
+                boolean lockedReject = lockedForStrangers && exemption == Exemption.NONE;
                 (lockedReject ? rejectedLocked : overflowSlot ? rejectedOverflow
                         : strict ? rejectedStrict : rejectedInFlight).get(kind).incrementAndGet();
-                Duration retry = lockedReject ? Duration.ofMillis(c.lockedUntil() - now)
+                Duration retry = lockedReject ? Duration.ofMillis(c.strangersLockedUntil() - now)
                         : c.failures() > 0
                         ? Duration.ofMillis(Math.max(1000, c.windowStart() + limits.getWindow().toMillis() - now))
                         : Duration.ofSeconds(1);
@@ -573,17 +585,19 @@ public class LoginThrottle {
             int failures = c.failures();
             long windowStart = c.windowStart();
             long lockedUntil = c.lockedUntil();
+            long extendedUntil = c.extendedUntil();
             int locks = c.locksAt(now);
             long locksUntil = c.locksUntil();
             if (outcome == Outcome.FAILURE) {
                 failures++;
                 if (!slot.overflow() && failures >= limits.getMaxFailures() && lockedUntil <= now) {
                     Duration duration = lockDuration(slot.kind(), locks);
-                    lockedUntil = now + duration.toMillis();
+                    lockedUntil = now + limits.getLockDuration().toMillis();
                     newLock[0] = new NewLock(failures, duration);
                     if (slot.kind() == Kind.USER) {
+                        extendedUntil = Math.max(extendedUntil, now + duration.toMillis());
                         locks++;
-                        locksUntil = lockedUntil + properties.getUserLockEscalation().getResetAfter().toMillis();
+                        locksUntil = extendedUntil + properties.getUserLockEscalation().getResetAfter().toMillis();
                     }
                 }
             } else if (outcome == Outcome.SUCCESS && slot.kind() != Kind.IP && slot.kind() != Kind.CLIENT_ID
@@ -595,7 +609,8 @@ public class LoginThrottle {
                 windowStart = now;
                 locks = 0;
             }
-            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil, locks, locksUntil);
+            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil, extendedUntil, locks,
+                    locksUntil);
             return next.idleAt(now) ? null : next;
         });
         return newLock[0];
@@ -634,7 +649,7 @@ public class LoginThrottle {
     }
 
     private static boolean evictable(Counter c, long now) {
-        return !c.lockedAt(now) && c.inFlight() == 0;
+        return c.strangersLockedUntil() <= now && c.inFlight() == 0;
     }
 
     /**

@@ -4,7 +4,7 @@
 
 ### Security
 
-- Consecutive throttle locks of one username get longer: 5, 10, then 15 minutes, back to 5 after a successful login or one quiet hour (#155). Networks with a recent successful login stay exempt. Settings: `app.login-throttle.user-lock-escalation.*`.
+- Consecutive throttle locks of one username get longer: 5, 10, then 15 minutes, back to 5 after a successful login or one quiet hour (#155). The extra time never applies to networks with a recent successful login. Settings: `app.login-throttle.user-lock-escalation.*`.
 - Embedded Tomcat 11.0.30 instead of the 11.0.27 that Spring Boot 4.2.0 manages (CVE-2026-118028, #185).
 - The admin API (`/api/v1/**`) accepts only access tokens issued to `furchert-ch`, `device-service` or `data-service` (`aud` allowlist, #153); tokens of other clients answer `401`. `/userinfo` is unchanged. Interim step until #101.
 - Admin API error responses no longer echo request input (#151): `error` is a constant text per case (for example `username already in use`, `unknown user`, `client id not available`), and `details` names the request field (`INTERFACES.md` §4 "Error messages"). Any other rejected argument answers `invalid request`. Clients that matched the old texts must switch to the status code and the `details` key; furchert-ch never did.

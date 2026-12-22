@@ -453,6 +453,47 @@ class LoginThrottleTest {
         assertThat(throttle.acquireLogin("owner", "198.51.100.1").admitted()).isFalse();   // the lock itself stays
     }
 
+    /**
+     * A known network loses its IP-lock exemption while the username is locked (#104). An escalated lock must not
+     * stretch that: for a known network a username lock ends after the base duration, as before #155.
+     */
+    @Test
+    void aKnownNetworkWithALockedIpWaitsOnlyForTheBaseLock() {
+        login("owner", "192.0.2.10", Outcome.SUCCESS);
+        for (int round = 0; round < 3; round++) {
+            clock.advance(lockUsername("owner", round).plusSeconds(1));
+        }
+        for (int i = 0; i < 5; i++) {
+            login("guess" + i, "192.0.2.10", Outcome.FAILURE);   // someone else at home trips the IP lock
+        }
+        assertThat(lockUsername("owner", 3)).isEqualTo(Duration.ofMinutes(15));
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10").admitted()).isFalse();   // both locked, as before
+
+        clock.advance(Duration.ofMinutes(5).plusSeconds(1));
+        assertThat(throttle.acquireLogin("owner", "198.51.100.1").admitted()).isFalse();   // strangers still wait
+        assertThat(login("owner", "192.0.2.10", Outcome.SUCCESS)).isTrue();
+        assertThat(throttle.acquireLogin("owner", "198.51.100.1").admitted()).isFalse();   // and keep waiting
+    }
+
+    /** The exemption above is no free pass: a known network keeps the bound of one threshold per base lock. */
+    @Test
+    void aKnownNetworkStaysBoundedDuringAnEscalatedLock() {
+        login("owner", "192.0.2.10", Outcome.SUCCESS);
+        for (int round = 0; round < 3; round++) {
+            clock.advance(lockUsername("owner", round).plusSeconds(1));
+        }
+        for (int i = 0; i < 5; i++) {
+            login("guess" + i, "192.0.2.10", Outcome.FAILURE);
+        }
+        lockUsername("owner", 3);
+        clock.advance(Duration.ofMinutes(5).plusSeconds(1));
+        int admitted = 0;
+        for (int i = 0; i < 50; i++) {
+            admitted += login("owner", "192.0.2.10", Outcome.FAILURE) ? 1 : 0;
+        }
+        assertThat(admitted).isEqualTo(3);
+    }
+
     @Test
     void aSuccessEndsTheEscalation() {
         clock.advance(lockUsername("owner", 0).plusSeconds(1));

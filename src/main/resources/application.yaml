@@ -143,8 +143,8 @@ app:
   login-throttle:
     enabled: true
     user: { max-failures: 10, window: 15m, lock-duration: 5m }
-    # Consecutive username locks double from user.lock-duration to max-duration: 5, 10, 15, 15 min (#155). Networks
-    # with a recent successful login stay exempt. max-duration = user.lock-duration turns the escalation off.
+    # Consecutive username locks double from user.lock-duration to max-duration: 5, 10, 15, 15 min (#155). The extra
+    # time never applies to networks with a recent successful login. max-duration = user.lock-duration turns the escalation off.
     user-lock-escalation: { max-duration: 15m, reset-after: 1h }
     ip: { max-failures: 20, window: 15m, lock-duration: 15m }
     client: { max-failures: 10, window: 5m, lock-duration: 5m }
