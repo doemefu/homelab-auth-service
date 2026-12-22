@@ -202,6 +202,35 @@ the hint fails the signature check and `/connect/logout` answers `400` without e
 4. Add env var reference to `k8s/deployment.yaml`
 5. Restart service (see "Restart service")
 
+If the client calls a homelab service, also set the audience (infrastructure `docs/054-access-token-audiences.md`):
+map each new service scope in `app.oidc.scope-audiences` (and list it in `ServiceScopes`), or set
+`user-token-audiences` on the client for user tokens. Without either, `aud` is the client id only, which services that check their own audience refuse.
+A new scope on a client that is already in the database also needs a Flyway migration (V6 and V10 are examples).
+
+### Service audiences: rollback floor (#101)
+
+**Once device-service or data-service requires its own audience, do not roll auth-service back behind the release that
+added `app.oidc.scope-audiences`, not even for an unrelated reason.** Older releases issue tokens without these
+audiences, and both services would answer every call with `401`. If it cannot be avoided, revert the audience change
+in device-service and data-service first. Until then a plain revert of the auth-service change is enough.
+
+A fault in the token claims shows only at the first refresh, about 15 minutes after a sign-in. After a change to
+`aud`, sign in to `https://furchert.ch/dashboard/auth`, wait 20 minutes, reload the page, and check the log:
+
+```bash
+kubectl -n apps logs deploy/auth-service --since=30m | grep -c ERROR   # expect 0
+```
+
+Read-only check of the audiences issued in the last 20 minutes (owner; prints client ids and audiences only, no
+token). Expected values: `INTERFACES.md` §1 "Access Token Audience":
+
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc \
+  "SELECT c.client_id, a.authorization_grant_type, substring(a.access_token_metadata from '\"aud\":\[[^]]*\]') AS aud, count(*) FROM oauth2_authorization a JOIN oauth2_registered_client c ON c.id = a.registered_client_id WHERE a.access_token_issued_at > now() - interval '20 minutes' GROUP BY 1, 2, 3 ORDER BY 1, 2"
+```
+
+If only sessions from the faulty release keep failing after a rollback, sign out and in again.
+
 ### Client secret not stored as {bcrypt}
 
 At start-up `StaticClientSeeder` logs one WARN per configured SSO client whose secret is not a `{bcrypt}` hash, for
@@ -336,6 +365,16 @@ COMMIT;
 SQL
 ```
 Afterwards `grafana` and `homeassistant` are no longer reserved usernames.
+
+### Removed localhost redirect URIs of device-service (#106)
+
+Flyway V12 removes the `localhost` entries from the existing `device-service` row when the release starts. Nothing to
+run by hand. Read-only check after the rollout (expected: only `https://device.furchert.ch` URIs):
+```bash
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc \
+  "SELECT redirect_uris, post_logout_redirect_uris FROM oauth2_registered_client WHERE client_id = 'device-service'"
+```
+Reverting the release does not put the entries back; that needs a new migration.
 
 ### Check usernames against client ids
 
@@ -607,13 +646,15 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
 - **Owner kept out right after a restart:** a restart (every merge) empties the known-network list, so a targeted
   attack on the owner's username can block new logins from every network for as long as it runs. Recovery: set
   the kill switch by pull request (the GitHub web UI needs no auth-service login), or raise
-  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` the same way.
+  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` (username lock) or `APP_LOGIN_THROTTLE_IP_MAX_FAILURES` (lock of one
+  network) the same way.
 - **Rollback:** `git revert` the merge commit on `main`; CI builds the image and Flux rolls it out.
 - **Live check:** the login form needs a session cookie and its CSRF token, and the Cloudflare edge rule allows 5
   requests per 10 s per IP, so space attempts at least 3 s apart. From the home network every failure also counts
-  for the home IP (20 per 15 min, then 15 min lock, and the known-good exemption does not lift an IP lock when the
-  username is locked too), so run such a test at most once per 15 minutes or from another network. Failed test
-  logins appear as login events in data-service.
+  for the home IP (8 per 15 min, then 15 min lock, and the known-good exemption does not lift an IP lock when the
+  username is locked too), so run such a test at most once per 15 minutes or from another network. From a network
+  that is not known for the username, quick failures lock the IP (8) before the username (10). Failed test logins
+  appear as login events in data-service.
 - The edge rule of spec 080 §4.7 (D32) stays; it bounds bcrypt CPU per source address, which the in-app throttle
   does not.
 

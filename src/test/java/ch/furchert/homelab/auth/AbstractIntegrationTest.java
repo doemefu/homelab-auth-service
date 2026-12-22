@@ -99,6 +99,15 @@ public abstract class AbstractIntegrationTest {
         registry.add("app.oidc.clients[5].grant-types[0]", () -> "authorization_code");
         registry.add("app.oidc.clients[5].grant-types[1]", () -> "refresh_token");
         registry.add("app.oidc.clients[5].grant-types[2]", () -> "client_credentials");
+        registry.add("app.oidc.clients[5].user-token-audiences[0]", () -> AUTH_API);
+        registry.add("app.oidc.clients[5].user-token-audiences[1]", () -> DEVICE_API);
+
+        // Mirrors application.yaml (docs/054, #101); the production file is checked by ProductionYamlServiceAudiencesTest.
+        registry.add("app.oidc.scope-audiences[clients:admin]", () -> AUTH_API);
+        registry.add("app.oidc.scope-audiences[login-events:read]", () -> AUTH_API);
+        registry.add("app.oidc.scope-audiences[netmon:read]", () -> DATA_API);
+        registry.add("app.oidc.scope-audiences[analytics:write]", () -> DATA_API);
+        registry.add("app.oidc.scope-audiences[analytics:read]", () -> DATA_API);
 
         // clients[6]: claude-mcp-hub — mirrors application.yaml (docs/080 §4.1, #107). The secret is a
         // throwaway value hashed here in the production format ({bcrypt}$2y$10$…, as htpasswd produces),
@@ -139,6 +148,10 @@ public abstract class AbstractIntegrationTest {
         registry.add("app.oidc.clients[7].restrict-to-allowed-users", () -> "true");
         registry.add("app.oidc.clients[7].allowed-users", () -> "clubowner");
     }
+
+    protected static final String AUTH_API = "https://auth.furchert.ch/api/v1";
+    protected static final String DEVICE_API = "https://device.furchert.ch";
+    protected static final String DATA_API = "https://data.furchert.ch";
 
     // Throwaway test secret "hub-secret"; cost 10 and revision $2y$ like the production value.
     static final String HUB_SECRET_HASH = "{bcrypt}" + new BCryptPasswordEncoder(

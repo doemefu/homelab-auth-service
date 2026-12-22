@@ -275,7 +275,7 @@ class OidcFlowIntegrationTest extends AbstractIntegrationTest {
         List<String> audiences = aud.isArray()
                 ? aud.values().stream().map(JsonNode::asString).toList()
                 : List.of(aud.asString());
-        assertThat(audiences).containsExactly("furchert-ch");
+        assertThat(audiences).containsExactly("furchert-ch", DATA_API);
         assertThat(claims.get("scope").isArray()).isTrue();
         assertThat(claims.get("scope").values().stream().map(JsonNode::asString).toList())
                 .containsExactly("netmon:read");
@@ -310,7 +310,7 @@ class OidcFlowIntegrationTest extends AbstractIntegrationTest {
         List<String> audiences = aud.isArray()
                 ? aud.values().stream().map(JsonNode::asString).toList()
                 : List.of(aud.asString());
-        assertThat(audiences).containsExactly("furchert-ch");
+        assertThat(audiences).containsExactly("furchert-ch", DATA_API);
         assertThat(claims.get("scope").values().stream().map(JsonNode::asString).toList())
                 .containsExactly(scope);
         assertThat(claims.has("role")).isFalse();

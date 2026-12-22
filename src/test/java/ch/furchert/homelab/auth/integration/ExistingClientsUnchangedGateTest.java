@@ -104,7 +104,7 @@ class ExistingClientsUnchangedGateTest extends AbstractIntegrationTest {
         Map<String, Object> c = AuthCodeFlow.payload(access);
         assertThat(h.get("typ")).isIn(null, "JWT");                 // never at+jwt
         assertThat(c).containsEntry("role", "USER").doesNotContainKey("client_id");
-        assertThat(AuthCodeFlow.audiences(c)).containsExactly(FC);
+        assertThat(AuthCodeFlow.audiences(c)).containsExactly(FC, AUTH_API, DEVICE_API);   // client id first (#101)
         assertThat(((Number) c.get("exp")).longValue() - ((Number) c.get("iat")).longValue()).isEqualTo(900L);
         long testuserId = userRepository.findByUsername("testuser").orElseThrow().getId();
         mockMvc.perform(get("/api/v1/users/{id}", testuserId).header("Authorization", "Bearer " + access))

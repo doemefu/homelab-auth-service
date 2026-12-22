@@ -29,10 +29,10 @@ public class LoginThrottleProperties {
     @NotNull
     private Limits user = new Limits(10, Duration.ofMinutes(15), Duration.ofMinutes(5));
 
-    /** Per client IP (IPv6 aggregated to its /64), form login only. */
+    /** Per client IP (IPv6 aggregated to its /64), form login only. Below the username threshold on purpose (#135). */
     @Valid
     @NotNull
-    private Limits ip = new Limits(20, Duration.ofMinutes(15), Duration.ofMinutes(15));
+    private Limits ip = new Limits(8, Duration.ofMinutes(15), Duration.ofMinutes(15));
 
     /** Per (client IP, client_id), every client-authenticating endpoint. */
     @Valid
