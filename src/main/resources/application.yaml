@@ -57,9 +57,8 @@ app:
       - client-id: device-service
         # The env var must include the Spring Security {id} prefix; production: "{bcrypt}$2y$10$..." (other encodings log a WARN, #100).
         client-secret: "${DEVICE_SERVICE_CLIENT_SECRET}"
-        redirect-uris:
+        redirect-uris:   # production only; existing rows: Flyway V12 (#106)
           - https://device.furchert.ch/login/oauth2/code/device-service
-          - http://localhost:8081/login/oauth2/code/device-service
         post-logout-redirect-uris:
           - https://device.furchert.ch
         scopes: [ openid, profile, email, "clients:admin" ]
@@ -78,6 +77,7 @@ app:
       - client-id: furchert-ch
         # The env var must include the Spring Security {id} prefix; production: "{bcrypt}$2y$10$..." (other encodings log a WARN, #100).
         client-secret: "${FURCHERT_CH_CLIENT_SECRET}"
+        # The localhost entries are for local development and accepted (#106, INTERFACES.md §2).
         redirect-uris:
           - https://furchert.ch/api/auth/callback/furchert-ch
           - http://localhost:3000/api/auth/callback/furchert-ch
@@ -157,7 +157,7 @@ app:
   login-throttle:
     enabled: true
     user: { max-failures: 10, window: 15m, lock-duration: 5m }
-    ip: { max-failures: 20, window: 15m, lock-duration: 15m }
+    ip: { max-failures: 8, window: 15m, lock-duration: 15m }
     client: { max-failures: 10, window: 5m, lock-duration: 5m }
     # All sources of one client_id (the IP header can be forged in-cluster): strict mode, 1 failure per source.
     client-id: { max-failures: 50, window: 5m, lock-duration: 5m }
