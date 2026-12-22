@@ -889,7 +889,7 @@ signature via `/oauth2/jwks` like any other token.
 
 1. **Single-Pod Limitation:** auth-service runs as a single pod (replicas: 1) because Spring Authorization Server stores sessions in memory. Scaling to multiple replicas requires adding Spring Session with Redis/PostgreSQL backend.
 
-2. **Token Expiry:** Access tokens expire after 15 minutes, refresh tokens after 7 days. Clients must implement token refresh logic. Per-client lifetimes can differ (`claude-mcp-hub`: 10 minutes, rotating refresh tokens).
+2. **Token Expiry:** Access tokens expire after 15 minutes, refresh tokens after 7 days. Clients must implement token refresh logic. Per-client lifetimes can differ (`claude-mcp-hub`: 10 minutes, rotating refresh tokens). Do not send the same refresh token twice at the same time: both requests can get `invalid_grant` and the refresh token is revoked, so the user has to sign in again. This also applies to clients that reuse their refresh token (`furchert-ch`, `litellm`); one refresh after another works.
 
 3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses stateless JWT tokens.
 
