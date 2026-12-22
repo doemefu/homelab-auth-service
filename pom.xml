@@ -30,6 +30,8 @@
 	</scm>
 	<properties>
 		<java.version>25</java.version>
+		<!-- PasskeyBrowserTest needs Chrome and runs in its own CI job -->
+		<excludedGroups>browser</excludedGroups>
 	</properties>
 
 	<dependencyManagement>
@@ -126,6 +128,12 @@
 		<dependency>
 			<groupId>org.springframework.security</groupId>
 			<artifactId>spring-security-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- Browser test of the passkey pages (#108); version managed by Spring Boot -->
+		<dependency>
+			<groupId>org.seleniumhq.selenium</groupId>
+			<artifactId>selenium-java</artifactId>
 			<scope>test</scope>
 		</dependency>
 		<dependency>

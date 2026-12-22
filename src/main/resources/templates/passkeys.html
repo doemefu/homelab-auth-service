@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <meta name="_csrf" th:content="${_csrf.token}"/>
+    <meta name="_csrf_header" th:content="${_csrf.headerName}"/>
+    <title>furchert.ch — Passkeys</title>
+    <link rel="stylesheet" href="/passkey/passkey.css"/>
+    <script src="/passkey/passkey.js" defer></script>
+</head>
+<body>
+<main class="card">
+    <h1>Passkeys</h1>
+    <p id="status" role="status" class="info"
+       th:text="${param.registered} ? 'The passkey is registered.' : (${param.removed} ? 'The passkey is removed.' : '')"></p>
+    <noscript><p class="error">This page needs JavaScript.</p></noscript>
+
+    <p th:if="${#lists.isEmpty(passkeys)}" id="none">No passkey is registered.</p>
+    <ul th:unless="${#lists.isEmpty(passkeys)}">
+        <li th:each="passkey : ${passkeys}">
+            <span class="name" th:text="${passkey.name}"></span>
+            <p>
+                <span th:text="${passkey.synchronised} ? 'Synchronised' : 'This device only'"></span>,
+                created <span th:text="${passkey.created}"></span>,
+                last used <span th:text="${passkey.lastUsed}"></span>
+            </p>
+            <button type="button" class="remove" th:data-id="${passkey.id}">Remove</button>
+        </li>
+    </ul>
+    <button th:unless="${#lists.isEmpty(passkeys)}" id="test" type="button">Test passkey</button>
+
+    <h2>Register a passkey</h2>
+    <p>Each passkey needs its own enrolment code. The operator creates it; it is valid for 15 minutes.</p>
+    <form id="register" method="post" action="/account/passkeys">
+        <label for="code">Enrolment code</label>
+        <input id="code" type="text" name="code" autocomplete="off" spellcheck="false" required/>
+        <label for="name">Name of the passkey</label>
+        <input id="name" type="text" name="name" maxlength="64" autocomplete="off" required/>
+        <button type="submit">Register passkey</button>
+    </form>
+</main>
+</body>
+</html>
