@@ -13,12 +13,14 @@ import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.List;
+
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * The admin API accepts only first-party audiences (#153): an ADMIN's access token issued to another relying
+ * The admin API accepts only its own audience (docs/054, #101): an ADMIN's access token issued to another relying
  * party (LiteLLM) is refused there, while the same token keeps working at {@code /userinfo}. The accepted
  * callers are covered with real tokens elsewhere: furchert-ch ({@code IdTokenBearerRejectionTest}),
  * device-service ({@code ExistingClientsUnchangedGateTest}) and data-service ({@code LoginEventOutboxIntegrationTest}).
@@ -60,8 +62,15 @@ class ApiAudienceAllowlistTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.role").value("ADMIN"));
 
-        // Positive control through the same chain: the same claims with a first-party audience are accepted.
-        String control = flow.resign(accessToken, "JWT", "furchert-ch");
+        // A client id alone is not enough, not even that of a client which calls this API.
+        for (String clientId : List.of("furchert-ch", "device-service", "data-service")) {
+            mockMvc.perform(get("/api/v1/users")
+                            .header("Authorization", "Bearer " + flow.resign(accessToken, "JWT", clientId)))
+                    .andExpect(status().isUnauthorized());
+        }
+
+        // Positive control through the same chain: the same claims with the API's audience are accepted.
+        String control = flow.resign(accessToken, "JWT", AUTH_API);
         mockMvc.perform(get("/api/v1/users").header("Authorization", "Bearer " + control))
                 .andExpect(status().isOk());
     }

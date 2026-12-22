@@ -1,5 +1,6 @@
 package ch.furchert.homelab.auth.config;
 
+import ch.furchert.homelab.auth.security.ApiAudienceValidator;
 import ch.furchert.homelab.auth.security.ServiceScopes;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -31,6 +32,11 @@ class ProductionYamlServiceAudiencesTest {
         assertThat(production().getScopeAudiences()).containsExactlyInAnyOrderEntriesOf(Map.of(
                 "clients:admin", AUTH_API, "login-events:read", AUTH_API,
                 "netmon:read", DATA_API, "analytics:write", DATA_API, "analytics:read", DATA_API));
+    }
+
+    @Test
+    void theAdminApiRequiresTheIssuedAudience() {
+        assertThat(ApiAudienceValidator.AUDIENCE).isEqualTo(AUTH_API);
     }
 
     @Test

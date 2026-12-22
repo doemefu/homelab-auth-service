@@ -21,15 +21,16 @@ class ApiAudienceValidatorTest {
                 .issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(60));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"furchert-ch", "device-service", "data-service"})
-    void acceptsTheFirstPartyCallers(String audience) {
-        assertThat(validator.validate(token().audience(List.of(audience)).build()).hasErrors()).isFalse();
-        assertThat(validator.validate(token().audience(List.of("other", audience)).build()).hasErrors()).isFalse();
+    @Test
+    void acceptsItsOwnAudience() {
+        String own = "https://auth.furchert.ch/api/v1";
+        assertThat(validator.validate(token().audience(List.of(own)).build()).hasErrors()).isFalse();
+        assertThat(validator.validate(token().audience(List.of("furchert-ch", own)).build()).hasErrors()).isFalse();
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"litellm", "claude-mcp-hub", "terra1", "Furchert-CH"})
+    @ValueSource(strings = {"furchert-ch", "device-service", "data-service", "litellm", "terra1",
+            "https://device.furchert.ch", "https://auth.furchert.ch", "https://auth.furchert.ch/api/v1/"})
     void rejectsEveryOtherAudience(String audience) {
         OAuth2TokenValidatorResult result = validator.validate(token().audience(List.of(audience)).build());
         assertThat(result.hasErrors()).isTrue();

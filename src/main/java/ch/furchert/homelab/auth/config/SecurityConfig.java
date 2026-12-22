@@ -74,7 +74,7 @@ public class SecurityConfig {
                         .sessionCreationPolicy(SessionCreationPolicy.STATELESS)
                 )
                 .oauth2ResourceServer(rs -> rs
-                        // The JwtDecoder bean plus the first-party audience allowlist (#153), for this chain
+                        // The JwtDecoder bean plus this API's own audience (docs/054, #101), for this chain
                         // only: the bean also authenticates /userinfo, which every relying party calls.
                         .jwt(jwt -> jwt.decoder(ApiAudienceValidator.restrict(jwtDecoder))
                                 .jwtAuthenticationConverter(jwtAuthenticationConverter()))
