@@ -15,6 +15,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.authentication.event.AbstractAuthenticationFailureEvent;
 import org.springframework.security.authentication.event.AuthenticationSuccessEvent;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
@@ -101,7 +102,8 @@ class PasskeyStepUpIntegrationTest extends AbstractIntegrationTest {
         assertThat(after.getPrincipal()).isSameAs(before.getPrincipal());
         assertThat(((UserDetails) after.getPrincipal()).getPassword()).isNull();
         assertThat(after.getCredentials()).isNull();
-        assertThat(after.getAuthorities()).containsAll(before.getAuthorities())
+        assertThat(List.<GrantedAuthority>copyOf(after.getAuthorities()))
+                .containsAll(List.<GrantedAuthority>copyOf(before.getAuthorities()))
                 .hasSize(before.getAuthorities().size() + 1)
                 .noneMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
         assertThat(passkeyFactors(session)).singleElement()
