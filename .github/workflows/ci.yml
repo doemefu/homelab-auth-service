@@ -52,6 +52,17 @@ jobs:
           shopt -s nullglob
           python3 .github/scripts/check_action_pins.py .github/workflows/*.yml .github/workflows/*.yaml
 
+  # build.yml runs on main only, so its docs-only filter (#99) is tested here.
+  image-filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the image build filter
+        run: python3 .github/scripts/image_build_needed.py --self-test
+
   actionlint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
