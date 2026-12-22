@@ -107,6 +107,28 @@ Standard OIDC claims plus custom claims:
 
 The `role` claim contains the user's role (`USER` or `ADMIN`). Every token is checked against the `users` table when it is issued, also on refresh and when an existing login session is reused: if the role there differs from the role at sign-in, the token gets `USER` until the user signs in again, and a deleted or `INACTIVE` user gets `invalid_grant` instead of a token.
 
+### Access Token Audience
+
+`aud` of an access token names the client that requested it **and** the services the token is for (contract:
+infrastructure `docs/054-access-token-audiences.md`, #101). ID tokens keep `aud` = client id.
+
+| Token | `aud` |
+|---|---|
+| `furchert-ch`, signed-in user | `furchert-ch`, `https://auth.furchert.ch/api/v1`, `https://device.furchert.ch` |
+| `furchert-ch`, scope `netmon:read`, `analytics:write` or `analytics:read` | `furchert-ch`, `https://data.furchert.ch` |
+| `device-service`, scope `clients:admin` | `device-service`, `https://auth.furchert.ch/api/v1` |
+| `data-service`, scope `login-events:read` | `data-service`, `https://auth.furchert.ch/api/v1` |
+| `litellm`, `device-service` sign-in, IoT device clients, any token without a mapped scope | the client id only |
+| `claude-mcp-hub`, `claude-club-mcp` | their own server only, without the client id (§2) |
+
+- The values are identifiers, compared exactly; they need not resolve. `https://data.furchert.ch` has no DNS record.
+- One value is serialised as a string, several as an array; accept both.
+- A service should require its own audience and nothing else. The client id stays in `aud` so that services which
+  still check it keep working, also after a rollback; do not build new checks on it.
+- Configuration: `app.oidc.scope-audiences` maps a service scope to a service, `user-token-audiences` lists the
+  services of a client's user tokens (§2). Both are read at every token issue, so a change needs no migration and
+  reaches a signed-in user with the next refresh.
+
 ### UserInfo Response
 
 ```json
@@ -260,8 +282,8 @@ restricts who can reach auth-service today; the mitigation is the NetworkPolicy
 follow-up in `../docs/060-network-monitoring.md` §10 (auth-service :8080 ingress
 only from cloudflared, furchert-ch and data-service).
 
-The access token carries `sub=furchert-ch`, `aud=furchert-ch` and
-`scope=["netmon:read"]`, with no `role` and no `device_id` claim. Only explicitly
+The access token carries `sub=furchert-ch`, `aud` = `furchert-ch` and
+`https://data.furchert.ch`, and `scope=["netmon:read"]`, with no `role` and no `device_id` claim. Only explicitly
 requested scopes are granted, and a client without `netmon:read` gets
 `400 invalid_scope`. Existing databases receive the grant and scope through Flyway
 `V6__furchert_ch_client_credentials.sql`; fresh databases get them from
@@ -291,8 +313,8 @@ curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
 
 furchert-ch requests exactly one scope per token (one token for `netmon:read`,
 one for `analytics:write`, one for `analytics:read`) and never combines them.
-The access token carries `sub=furchert-ch`, `aud=furchert-ch` and
-`scope=["analytics:write"]` or `scope=["analytics:read"]`, with no `role` and no
+The access token carries `sub=furchert-ch`, `aud` = `furchert-ch` and
+`https://data.furchert.ch`, and `scope=["analytics:write"]` or `scope=["analytics:read"]`, with no `role` and no
 `device_id` claim; a client without the scope gets `400 invalid_scope`. Existing
 databases receive the scopes through Flyway `V10__furchert_ch_analytics_scopes.sql`;
 fresh databases get them from `application.yaml` via the seeder.
@@ -470,6 +492,7 @@ defaults keep the behaviour of all other clients unchanged.
 | `require-authorization-consent` | `false` | Show the consent page before issuing a code |
 | `access-token-time-to-live` | `app.jwt.access-token-expiry` (15 min) | Access-token lifetime, e.g. `10m` |
 | `access-token-audience` | none | Audience-bound tokens: `typ: at+jwt`, `aud` = this value, a `client_id` claim, no `role`. Also marks the seeded row with `settings.client.homelab.audience-bound` |
+| `user-token-audiences` | `[]` | Services (audiences) this client's user access tokens are valid for, next to the client id (§1 "Access Token Audience"); ignored with `access-token-audience` |
 | `allowed-resources` | `[]` | Allowed `resource` values; empty = the parameter is ignored |
 | `restrict-to-allowed-users` | `false` | Only `allowed-users` may obtain a code |
 | `allowed-users` | `[]` | Exact, case-sensitive usernames (a comma-separated env value binds to the list) |
@@ -576,7 +599,7 @@ The REST API uses **Bearer token authentication** with JWT tokens obtained via O
 
 - **Header:** `Authorization: Bearer <token>`
 - **Token Type:** Access token from OIDC token endpoint. **ID tokens are rejected** with `401`, recognised by their `azp` claim: Spring Authorization Server sets `azp` on every ID token and on no access token. ID tokens are signed with the same key and carry `role` too, so without this check an ID token, which every OIDC client receives, would act as an access token for its 30 min lifetime.
-- **Audience (#153):** only access tokens whose `aud` contains `furchert-ch`, `device-service` or `data-service` are accepted; any other token answers `401`. Spring Authorization Server sets `aud` to the client that requested the token, so an access token issued to another relying party (for example LiteLLM) is refused here even when it carries `role: ADMIN`. A new caller of this API needs its client id added to `ApiAudienceValidator` first. This is an interim rule until resource-scoped audiences exist (#101). It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
+- **Audience (#153):** only access tokens whose `aud` contains `furchert-ch`, `device-service` or `data-service` are accepted; any other token answers `401`. `aud` contains the client that requested the token (audience-bound clients excepted), so an access token issued to another relying party (for example LiteLLM) is refused here even when it carries `role: ADMIN`. A new caller of this API needs its client id added to `ApiAudienceValidator` first. This is an interim rule until this API requires its own audience `https://auth.furchert.ch/api/v1` (#101, last step); tokens already carry that value. It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
 
 ### Authorization Rules
 

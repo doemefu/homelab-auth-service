@@ -202,6 +202,27 @@ the hint fails the signature check and `/connect/logout` answers `400` without e
 4. Add env var reference to `k8s/deployment.yaml`
 5. Restart service (see "Restart service")
 
+If the client calls a homelab service, also set the audience (infrastructure `docs/054-access-token-audiences.md`):
+map each new service scope in `app.oidc.scope-audiences` (and list it in `ServiceScopes`), or set
+`user-token-audiences` on the client for user tokens. Without either, `aud` is the client id only, which services that check their own audience refuse.
+A new scope on a client that is already in the database also needs a Flyway migration (V6 and V10 are examples).
+
+### Service audiences: rollback floor (#101)
+
+**Once device-service or data-service requires its own audience, do not roll auth-service back behind the release that
+added `app.oidc.scope-audiences`, not even for an unrelated reason.** Older releases issue tokens without these
+audiences, and both services would answer every call with `401`. If it cannot be avoided, revert the audience change
+in device-service and data-service first. Until then a plain revert of the auth-service change is enough.
+
+A fault in the token claims shows only at the first refresh, about 15 minutes after a sign-in. After a change to
+`aud`, sign in to `https://furchert.ch/dashboard/auth`, wait 20 minutes, reload the page, and check the log:
+
+```bash
+kubectl -n apps logs deploy/auth-service --since=30m | grep -c ERROR   # expect 0
+```
+
+If only sessions from the faulty release keep failing after a rollback, sign out and in again.
+
 ### Client secret not stored as {bcrypt}
 
 At start-up `StaticClientSeeder` logs one WARN per configured SSO client whose secret is not a `{bcrypt}` hash, for

@@ -44,6 +44,15 @@ app:
     device-clients:
       access-token-ttl-seconds: 3600
       allowed-scopes: [ mqtt:pub, mqtt:sub ]
+    # Which service a service scope belongs to (homelab docs/054, #101): client_credentials tokens carry the audience
+    # of each granted scope next to the client id. Read at every token issue. A new service scope needs an entry here;
+    # keep the brackets, Boot drops the colon from a plain key.
+    scope-audiences:
+      "[clients:admin]": https://auth.furchert.ch/api/v1
+      "[login-events:read]": https://auth.furchert.ch/api/v1
+      "[netmon:read]": https://data.furchert.ch
+      "[analytics:write]": https://data.furchert.ch
+      "[analytics:read]": https://data.furchert.ch
     clients:
       - client-id: device-service
         # The env var must include the Spring Security {id} prefix; production: "{bcrypt}$2y$10$..." (other encodings log a WARN, #100).
@@ -81,6 +90,11 @@ app:
         # analytics:write and analytics:read, docs/100 §11). Existing databases get the
         # extra grant + scopes via Flyway V6 and V10 — the seeder skips existing clients.
         grant-types: [ authorization_code, refresh_token, client_credentials ]
+        # Services the signed-in user's access token is valid for (docs/054). Read at every token issue, so a
+        # change needs no migration.
+        user-token-audiences:
+          - https://auth.furchert.ch/api/v1
+          - https://device.furchert.ch
       - client-id: data-service
         # Pulls the login-event outbox (docs/060 §7.6). OPTIONAL: the empty default keeps the IdP
         # starting when the Secret key does not exist yet; a blank secret means the seeder skips
