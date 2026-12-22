@@ -537,7 +537,7 @@ elsewhere.
 kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -tAc "SELECT count(*) FROM user_credentials c JOIN user_entities e ON e.id = c.user_entity_user_id WHERE e.name = '<username>'"
 ```
 
-**4. Switch the requirement on.** Merge this entry, wait for the rollout and run the check of step 1:
+**4. Switch the requirement on.** Set this entry by pull request, wait for the rollout and run the check of step 1:
 ```yaml
             - name: CLAUDE_MCP_HUB_REQUIRE_PASSKEY
               value: "true"
@@ -553,10 +553,11 @@ asks for a new sign-in.
 **Lost passkey.** The order matters: a running session keeps a confirmation it already has.
 
 1. Remove it. If another passkey is left, press "Remove" next to the lost one on
-   `https://auth.furchert.ch/account/passkeys` and confirm with the one that is left. If all are lost:
+   `https://auth.furchert.ch/account/passkeys` and confirm with the one that is left. If all are lost, delete them
+   in the database. This statement removes **all** passkeys of that user, also one that still works:
 ```bash
 kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -c "DELETE FROM user_entities WHERE name = '<username>'"
-# expected: DELETE 1
+# expected: DELETE 1 (the user entry; all its passkeys go with it)
 ```
 2. End all sessions, of every user: `kubectl -n apps delete pod -l app=auth-service` (see "Restart service").
 3. Run "Revoke the authorizations and the consent" for `claude-mcp-hub`. Access tokens already issued stay valid for at
