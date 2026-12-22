@@ -7,7 +7,9 @@ import org.springframework.security.oauth2.server.authorization.client.Registere
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 @ConfigurationProperties(prefix = "app.oidc")
@@ -18,6 +20,12 @@ public class OidcClientProperties {
     private String issuer;
     private List<ClientDefinition> clients = new ArrayList<>();
     private DeviceClientsProperties deviceClients = new DeviceClientsProperties();
+    /**
+     * Service scope → audience of the service it belongs to (docs/054). A client_credentials token gets the
+     * audiences of its granted scopes. YAML keys need bracket notation ("[netmon:read]"): Boot drops the colon
+     * from a plain map key.
+     */
+    private Map<String, String> scopeAudiences = new LinkedHashMap<>();
 
     @Getter
     @Setter
@@ -49,6 +57,11 @@ public class OidcClientProperties {
          * aud = [this value], a client_id claim and no role claim (docs/080 §4.2). Null = default shape.
          */
         private String accessTokenAudience;
+        /**
+         * Services (audiences) this client's user access tokens are valid for, next to the client id (docs/054).
+         * Empty = the client id only. Ignored for clients with an accessTokenAudience.
+         */
+        private List<String> userTokenAudiences = new ArrayList<>();
         /** Accepted RFC 8707 resource values. Empty = the parameter is ignored (default). */
         private List<String> allowedResources = new ArrayList<>();
         /** true = only allowedUsers may obtain an authorization code; an empty list rejects everyone. */

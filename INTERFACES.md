@@ -107,6 +107,28 @@ Standard OIDC claims plus custom claims:
 
 The `role` claim contains the user's role (`USER` or `ADMIN`). Every token is checked against the `users` table when it is issued, also on refresh and when an existing login session is reused: if the role there differs from the role at sign-in, the token gets `USER` until the user signs in again, and a deleted or `INACTIVE` user gets `invalid_grant` instead of a token.
 
+### Access Token Audience
+
+`aud` of an access token names the client that requested it **and** the services the token is for (contract:
+infrastructure `docs/054-access-token-audiences.md`, #101). ID tokens keep `aud` = client id.
+
+| Token | `aud` |
+|---|---|
+| `furchert-ch`, signed-in user | `furchert-ch`, `https://auth.furchert.ch/api/v1`, `https://device.furchert.ch` |
+| `furchert-ch`, scope `netmon:read`, `analytics:write` or `analytics:read` | `furchert-ch`, `https://data.furchert.ch` |
+| `device-service`, scope `clients:admin` | `device-service`, `https://auth.furchert.ch/api/v1` |
+| `data-service`, scope `login-events:read` | `data-service`, `https://auth.furchert.ch/api/v1` |
+| `litellm`, `device-service` sign-in, IoT device clients, any token without a mapped scope | the client id only |
+| `claude-mcp-hub`, `claude-club-mcp` | their own server only, without the client id (§2) |
+
+- The values are identifiers, compared exactly; they need not resolve. `https://data.furchert.ch` has no DNS record.
+- One value is serialised as a string, several as an array; accept both.
+- A service should require its own audience and nothing else. The client id stays in `aud` so that services which
+  still check it keep working, also after a rollback; do not build new checks on it.
+- Configuration: `app.oidc.scope-audiences` maps a service scope to a service, `user-token-audiences` lists the
+  services of a client's user tokens (§2). Both are read at every token issue, so a change needs no migration and
+  reaches a signed-in user with the next refresh.
+
 ### UserInfo Response
 
 ```json
@@ -239,6 +261,20 @@ spring:
           jwk-set-uri: http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks
 ```
 
+The client accepts only the production redirect URI above (#106; existing rows: Flyway V12). A device-service
+running on `localhost` cannot use this client for its Swagger UI login; the live API docs are at
+`https://device.furchert.ch/swagger-ui.html`.
+
+### furchert-ch — redirect URIs
+
+| | Production | Local development |
+|---|---|---|
+| Redirect URI | `https://furchert.ch/api/auth/callback/furchert-ch` | `http://localhost:3000/api/auth/callback/furchert-ch` |
+| Post-logout redirect URI | `https://furchert.ch` | `http://localhost:3000` |
+
+The `localhost` entries are accepted (owner decision 2026-12-22, #106): there is a single developer, the client has a
+secret, and PKCE is mandatory. Move them to a separate development client if that changes.
+
 ### furchert-ch — service token for data-service (`netmon:read`)
 
 The `furchert-ch` client has `authorization_code` + `refresh_token` (dashboard SSO)
@@ -260,8 +296,8 @@ restricts who can reach auth-service today; the mitigation is the NetworkPolicy
 follow-up in `../docs/060-network-monitoring.md` §10 (auth-service :8080 ingress
 only from cloudflared, furchert-ch and data-service).
 
-The access token carries `sub=furchert-ch`, `aud=furchert-ch` and
-`scope=["netmon:read"]`, with no `role` and no `device_id` claim. Only explicitly
+The access token carries `sub=furchert-ch`, `aud` = `furchert-ch` and
+`https://data.furchert.ch`, and `scope=["netmon:read"]`, with no `role` and no `device_id` claim. Only explicitly
 requested scopes are granted, and a client without `netmon:read` gets
 `400 invalid_scope`. Existing databases receive the grant and scope through Flyway
 `V6__furchert_ch_client_credentials.sql`; fresh databases get them from
@@ -291,8 +327,8 @@ curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
 
 furchert-ch requests exactly one scope per token (one token for `netmon:read`,
 one for `analytics:write`, one for `analytics:read`) and never combines them.
-The access token carries `sub=furchert-ch`, `aud=furchert-ch` and
-`scope=["analytics:write"]` or `scope=["analytics:read"]`, with no `role` and no
+The access token carries `sub=furchert-ch`, `aud` = `furchert-ch` and
+`https://data.furchert.ch`, and `scope=["analytics:write"]` or `scope=["analytics:read"]`, with no `role` and no
 `device_id` claim; a client without the scope gets `400 invalid_scope`. Existing
 databases receive the scopes through Flyway `V10__furchert_ch_analytics_scopes.sql`;
 fresh databases get them from `application.yaml` via the seeder.
@@ -470,6 +506,7 @@ defaults keep the behaviour of all other clients unchanged.
 | `require-authorization-consent` | `false` | Show the consent page before issuing a code |
 | `access-token-time-to-live` | `app.jwt.access-token-expiry` (15 min) | Access-token lifetime, e.g. `10m` |
 | `access-token-audience` | none | Audience-bound tokens: `typ: at+jwt`, `aud` = this value, a `client_id` claim, no `role`. Also marks the seeded row with `settings.client.homelab.audience-bound` |
+| `user-token-audiences` | `[]` | Services (audiences) this client's user access tokens are valid for, next to the client id (§1 "Access Token Audience"); ignored with `access-token-audience` |
 | `allowed-resources` | `[]` | Allowed `resource` values; empty = the parameter is ignored |
 | `restrict-to-allowed-users` | `false` | Only `allowed-users` may obtain a code |
 | `allowed-users` | `[]` | Exact, case-sensitive usernames (a comma-separated env value binds to the list) |
@@ -526,21 +563,26 @@ spring:
         jwt:
           issuer-uri: https://auth.furchert.ch
           jwk-set-uri: http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks
+          audiences: https://device.furchert.ch   # the service's own name (§1 "Access Token Audience"), never a client id
 ```
 
 **Important:** For cluster-internal services, use the internal JWKS URI (`http://auth-service.apps.svc.cluster.local:8080/oauth2/jwks`) to avoid external network calls. The public URL (`https://auth.furchert.ch/oauth2/jwks`) can also be used but adds latency.
 
-**Reject ID tokens.** The YAML above only configures Spring's default validators (signature, `exp`/`nbf`, `iss`), and those accept an ID token as well. ID tokens are signed with the same key and carry `role`. Register a validator that refuses tokens with an `azp` claim, as auth-service does for its own API (`AuthorizationServerConfig#jwtDecoder`):
+**Reject ID tokens.** The YAML above only configures Spring's default validators (signature, `exp`/`nbf`, `iss`) and the audience check. A client's ID token never carries a service name, but keep a second barrier: the default validators alone accept an ID token as well. ID tokens are signed with the same key and carry `role`. Register a validator that refuses tokens with an `azp` claim, as auth-service does for its own API (`AuthorizationServerConfig#jwtDecoder`). A `JwtDecoder` bean of your own replaces Boot's, so it must check the audience itself:
 
 ```java
 @Bean
 JwtDecoder jwtDecoder(@Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
-                      @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer) {
+                      @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer,
+                      @Value("${spring.security.oauth2.resourceserver.jwt.audiences}") String audience) {
     NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri).build();
     OAuth2TokenValidator<Jwt> noIdTokens = jwt -> jwt.hasClaim("azp")
             ? OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token", "ID tokens are not accepted", null))
             : OAuth2TokenValidatorResult.success();
-    decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(new JwtIssuerValidator(issuer), noIdTokens));
+    OAuth2TokenValidator<Jwt> ownAudience = new JwtClaimValidator<List<String>>("aud",
+            aud -> aud != null && aud.contains(audience));
+    decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(
+            new JwtIssuerValidator(issuer), ownAudience, noIdTokens));
     return decoder;
 }
 ```
@@ -555,7 +597,7 @@ For services not using Spring Security, implement JWT validation using the JWKS:
 4. Verify the token signature
 5. Validate claims:
    - `iss` = `https://auth.furchert.ch`
-   - `aud` = your client ID
+   - `aud` contains your service's own name (§1 "Access Token Audience"); it can be a string or an array. Do not check for a client id.
    - `exp` > current time
    - no `azp` claim. Only ID tokens carry it; never accept an ID token as a bearer token.
 
@@ -576,7 +618,7 @@ The REST API uses **Bearer token authentication** with JWT tokens obtained via O
 
 - **Header:** `Authorization: Bearer <token>`
 - **Token Type:** Access token from OIDC token endpoint. **ID tokens are rejected** with `401`, recognised by their `azp` claim: Spring Authorization Server sets `azp` on every ID token and on no access token. ID tokens are signed with the same key and carry `role` too, so without this check an ID token, which every OIDC client receives, would act as an access token for its 30 min lifetime.
-- **Audience (#153):** only access tokens whose `aud` contains `furchert-ch`, `device-service` or `data-service` are accepted; any other token answers `401`. Spring Authorization Server sets `aud` to the client that requested the token, so an access token issued to another relying party (for example LiteLLM) is refused here even when it carries `role: ADMIN`. A new caller of this API needs its client id added to `ApiAudienceValidator` first. This is an interim rule until resource-scoped audiences exist (#101). It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
+- **Audience (#153):** only access tokens whose `aud` contains `furchert-ch`, `device-service` or `data-service` are accepted; any other token answers `401`. `aud` contains the client that requested the token (audience-bound clients excepted), so an access token issued to another relying party (for example LiteLLM) is refused here even when it carries `role: ADMIN`. A new caller of this API needs its client id added to `ApiAudienceValidator` first. This is an interim rule until this API requires its own audience `https://auth.furchert.ch/api/v1` (#101, last step); tokens already carry that value. It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
 
 ### Authorization Rules
 
@@ -896,7 +938,7 @@ signature via `/oauth2/jwks` like any other token.
 4. **Key Rotation:** When RSA keys are rotated, all existing tokens become invalid immediately. Downstream services must fetch the new JWKS.
 
 5. **Failed-attempt throttle (#104):** in-memory, temporary locks; only failures count; `users.status` is never changed and no authorization is revoked. Defaults (`app.login-throttle.*`):
-   - `POST /login`: per submitted username (lower-cased, trimmed; existing or not) 10 failures in 15 min lock it for 5 min, and per client IP (IPv6 aggregated to its /64) 20 failures in 15 min lock it for 15 min. A throttled attempt is redirected to `/login?throttled` before any credential check ("Too many failed sign-in attempts"), the same for existing and unknown usernames. A (username, network) pair with a successful login in the last 30 days is exempt from the username lock, and from the IP lock unless the username is locked too. Wrong credentials and disabled/locked accounts count; infrastructure errors do not.
+   - `POST /login`: per submitted username (lower-cased, trimmed; existing or not) 10 failures in 15 min lock it for 5 min, and per client IP (IPv6 aggregated to its /64) 8 failures in 15 min lock it for 15 min. A throttled attempt is redirected to `/login?throttled` before any credential check ("Too many failed sign-in attempts"), the same for existing and unknown usernames. A (username, network) pair with a successful login in the last 30 days is exempt from the username lock, and from the IP lock unless the username is locked too. Wrong credentials and disabled/locked accounts count; infrastructure errors do not.
    - Client authentication (`client_secret_basic`/`client_secret_post` at the token, introspection and revocation endpoints): per (client IP, client_id) 10 wrong secrets (`invalid_client` for a registered client that allows the presented method) in 5 min lock that pair for 5 min. A throttled request gets `429`, `Retry-After: <seconds>`, `Cache-Control: no-store` and `{"error":"temporarily_unavailable","error_description":"..."}` (not an RFC 6749 error code; how each client library reacts to it is unverified). A secret that already authenticated the client since the last restart passes the lock, so once a client has authenticated after a restart, other callers cannot lock it out (before that, failures from its own source IP can). Until then at most 10 attempts per (IP, client_id) run at once. Unknown client ids are never tracked. Other client-authentication errors keep Spring Authorization Server's default (401 `invalid_client`, else 400).
    - Per client_id over all sources: 50 such failures in 5 min put the client into strict mode for 5 min: each tracked source gets one attempt at a time, and a source that already has a failure is rejected (`429`) until its window ends, without a lock (overflow keys keep their own bound). A known secret is always admitted, but a shared source (NAT, the claude.ai egress) that carries someone else's failure is rejected for the rest of that window if the client has not authenticated since the last restart. It cuts guesses per real network about tenfold; it does not stop a caller who can forge the IP header (#133). Successes do not reset this count.
    - The client IP is `CF-Connecting-IP` (set by Cloudflare for tunnel traffic), else the remote address (which Tomcat's RemoteIpValve may take from `X-Forwarded-For`). Both are forgeable by anything that reaches the pod without passing Cloudflare, i.e. from inside the cluster (accepted, infrastructure docs/060 §10). Such a caller can rotate the per-IP keys and so is not stopped by strict mode either; only the username key does not depend on the IP. A trusted-proxy definition (only honour the header from the tunnel) is a follow-up (#133); it needs NetworkPolicies (homelab#127) or an edge-added secret header.

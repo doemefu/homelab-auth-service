@@ -104,6 +104,7 @@ class DeviceClientLifecycleTest extends AbstractIntegrationTest {
                 StandardCharsets.UTF_8);
         JsonNode payload = objectMapper.readTree(payloadJson);
         assertThat(payload.get("device_id").asString()).isEqualTo("terra-lc");
+        assertThat(payload.get("aud").asString()).isEqualTo("terra-lc");   // a string: no service audience (#101)
         // The JWT scope claim is encoded as an array by Spring Authorization Server.
         JsonNode scopeNode = payload.get("scope");
         assertThat(scopeNode.isArray()).as("scope claim is an array").isTrue();
