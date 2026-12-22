@@ -35,6 +35,11 @@ public class PasskeyFeature {
         return enabled;
     }
 
+    /** The same decision without the log line, for conditions that run before any bean exists. */
+    public static boolean isUsable(PasskeyProperties properties) {
+        return properties.isEnabled() && problems(properties).isEmpty();
+    }
+
     private static List<String> problems(PasskeyProperties properties) {
         List<String> problems = new ArrayList<>();
         String rpId = properties.getRpId();
@@ -48,7 +53,7 @@ public class PasskeyFeature {
         return problems;
     }
 
-    /** Exactly the form a browser reports: lower-case scheme://host[:port] with nothing after it. */
+    /** Exactly the form a browser reports: lower-case scheme://host[:port], no default port, nothing after it. */
     private static boolean matches(String origin, String rpId) {
         URI uri;
         try {
@@ -62,7 +67,9 @@ public class PasskeyFeature {
         }
         String port = uri.getPort() == -1 ? "" : ":" + uri.getPort();
         boolean secure = "https".equals(uri.getScheme()) || ("http".equals(uri.getScheme()) && LOCALHOST.equals(host));
+        boolean defaultPort = uri.getPort() == ("https".equals(uri.getScheme()) ? 443 : 80);
         return secure
+                && !defaultPort
                 && origin.equals(uri.getScheme() + "://" + host + port)
                 && origin.equals(origin.toLowerCase(Locale.ROOT))
                 && (host.equals(rpId) || host.endsWith("." + rpId));
