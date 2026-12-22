@@ -169,7 +169,7 @@ app:
   password:
     bcrypt-strength: ${APP_PASSWORD_BCRYPT_STRENGTH:12}
 
-  # Passkeys as second factor (#108, docs/SPEC-passkey-second-factor.md). Nothing uses these settings yet.
+  # Passkeys as second factor (#108, docs/SPEC-passkey-second-factor.md). While off, none of the endpoints exist.
   # Changing rp-id invalidates every registered passkey.
   passkey:
     enabled: ${PASSKEY_ENABLED:false}

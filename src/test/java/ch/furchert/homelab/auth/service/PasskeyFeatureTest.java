@@ -48,6 +48,7 @@ class PasskeyFeatureTest {
             "https://notauth.test.local",           // only a suffix of the name
             "https://auth.test.local/",             // not an origin
             "https://Auth.test.local",              // browsers report lower case
+            "https://auth.test.local:443",          // browsers leave the default port out
             "auth.test.local",
             "https://auth test"})
     void offWithOneWarningWhenAnOriginDoesNotFit(String origin, CapturedOutput output) {

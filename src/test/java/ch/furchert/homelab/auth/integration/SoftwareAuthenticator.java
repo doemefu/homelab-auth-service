@@ -40,6 +40,8 @@ final class SoftwareAuthenticator {
     String origin;
     String rpIdOverride;
     boolean userVerified = true;
+    /** Many synchronised passkeys report 0 forever, so the counter cannot reveal a repeated answer. */
+    boolean counterStaysZero;
 
     SoftwareAuthenticator(Algorithm algorithm, String origin) {
         this(algorithm, origin, randomBytes(32));
@@ -95,7 +97,7 @@ final class SoftwareAuthenticator {
     private byte[] authenticatorData(String rpId, int extraFlags, byte[] attestedCredentialData) {
         int flags = USER_PRESENT | (userVerified ? USER_VERIFIED : 0) | extraFlags;
         byte[] rpIdHash = sha256((rpIdOverride != null ? rpIdOverride : rpId).getBytes(StandardCharsets.UTF_8));
-        return concat(rpIdHash, new byte[] {(byte) flags}, ByteBuffer.allocate(4).putInt(++counter).array(),
+        return concat(rpIdHash, new byte[] {(byte) flags}, ByteBuffer.allocate(4).putInt(counterStaysZero ? 0 : ++counter).array(),
                 attestedCredentialData);
     }
 
