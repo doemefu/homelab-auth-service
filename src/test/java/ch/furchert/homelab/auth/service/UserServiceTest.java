@@ -7,6 +7,7 @@ import ch.furchert.homelab.auth.dto.UserPage;
 import ch.furchert.homelab.auth.dto.UserResponse;
 import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
+import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -365,7 +366,7 @@ class UserServiceTest {
         when(reservedClientIds.isReserved("Furchert-CH")).thenReturn(true);
 
         assertThatThrownBy(() -> userService.createUser(request))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(ResourceConflictException.class)
                 .hasMessage("username not available");
         verify(reservedClientIds).lockIdentityNamespace();
         verify(userRepository, never()).save(any(User.class));
@@ -378,7 +379,7 @@ class UserServiceTest {
         when(reservedClientIds.isReserved("device-service")).thenReturn(true);
 
         assertThatThrownBy(() -> userService.updateUser(1L, request))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(ResourceConflictException.class)
                 .hasMessage("username not available");
         verify(reservedClientIds).lockIdentityNamespace();
         verify(userRepository, never()).save(any(User.class));
