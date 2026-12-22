@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <meta name="_csrf" th:content="${_csrf.token}"/>
+    <meta name="_csrf_header" th:content="${_csrf.headerName}"/>
+    <title>furchert.ch — Confirm with a passkey</title>
+    <link rel="stylesheet" href="/passkey/passkey.css"/>
+    <script src="/passkey/passkey.js" defer></script>
+</head>
+<body>
+<main class="card">
+    <h1>Confirm with a passkey</h1>
+    <th:block th:if="${registered}">
+        <p th:if="${waiting}">The application you are signing in to needs a passkey in addition to your password.</p>
+        <p th:unless="${waiting}">No sign-in is waiting. If you came from an application, start the connection again
+            there.</p>
+        <button id="confirm" type="button">Confirm with passkey</button>
+    </th:block>
+    <p th:unless="${registered}" id="none">No passkey is registered for your account. Registering one needs an
+        enrolment code: <a href="/account/passkeys">Manage passkeys</a>.</p>
+    <p id="status" role="status"></p>
+    <noscript><p class="error">This page needs JavaScript.</p></noscript>
+</main>
+</body>
+</html>

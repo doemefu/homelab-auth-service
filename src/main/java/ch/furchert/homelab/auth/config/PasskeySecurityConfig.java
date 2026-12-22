@@ -10,10 +10,12 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.authorization.AllRequiredFactorsAuthorizationManager;
 import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.authentication.session.ChangeSessionIdAuthenticationStrategy;
 import org.springframework.security.web.webauthn.api.AuthenticatorSelectionCriteria;
 import org.springframework.security.web.webauthn.api.PublicKeyCredentialRpEntity;
@@ -29,13 +31,18 @@ import org.springframework.security.web.webauthn.management.Webauthn4JRelyingPar
 import java.time.Duration;
 import java.util.HashSet;
 
-/** Passkey step-up and enrolment endpoints (#108, docs/SPEC-passkey-second-factor.md §4). */
+/** Passkey step-up and enrolment (#108, docs/SPEC-passkey-second-factor.md §4). */
 @Configuration
 @Conditional(PasskeyEnabledCondition.class)
 public class PasskeySecurityConfig {
 
     /** How long a passkey confirmation counts as fresh (spec §3.1, §4.1). */
     static final Duration FRESH = Duration.ofMinutes(10);
+
+    /** No inline script or style; {@code form-action} is safe here because no form leads to a client. */
+    static final String PASSKEY_PAGE_CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; "
+            + "style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+            + "object-src 'none'";
 
     @Bean
     WebAuthnRelyingPartyOperations passkeyRelyingParty(PublicKeyCredentialUserEntityRepository userEntities,
@@ -76,16 +83,24 @@ public class PasskeySecurityConfig {
         assertionFilter.setAuthenticationSuccessHandler(stepUp::onSuccess);
         assertionFilter.setAuthenticationFailureHandler(stepUp::onFailure);
 
+        AuthenticationEntryPoint loginPage = new LoginUrlAuthenticationEntryPoint("/login");
+        AuthenticationEntryPoint unauthorized = new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED);
+
         http
                 .securityMatcher("/login/passkey", "/login/webauthn", "/webauthn/authenticate/options",
                         "/account/passkeys", "/account/passkeys/**", "/passkey/**")
                 .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(HttpMethod.GET, "/passkey/passkey.js", "/passkey/passkey.css").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/login/passkey", "/account/passkeys").access(password)
                         .requestMatchers(HttpMethod.POST, "/webauthn/authenticate/options", "/login/webauthn",
                                 "/account/passkeys/options", "/account/passkeys").access(password)
                         .requestMatchers(HttpMethod.DELETE, "/account/passkeys/{id}").access(freshPasskey)
                         .anyRequest().denyAll())
-                .exceptionHandling(ex -> ex
-                        .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
+                // Every GET is a page; the other requests come from the script.
+                .exceptionHandling(ex -> ex.authenticationEntryPoint((request, response, failure) ->
+                        (HttpMethod.GET.matches(request.getMethod()) ? loginPage : unauthorized)
+                                .commence(request, response, failure)))
+                .headers(headers -> headers.contentSecurityPolicy(csp -> csp.policyDirectives(PASSKEY_PAGE_CSP)))
                 .addFilterAfter(new PublicKeyCredentialRequestOptionsFilter(relyingParty), AuthorizationFilter.class)
                 .addFilterAfter(assertionFilter, AuthorizationFilter.class);
 

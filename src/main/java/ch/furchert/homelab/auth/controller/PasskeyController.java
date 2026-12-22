@@ -16,8 +16,12 @@ import org.springframework.security.web.webauthn.api.PublicKeyCredential;
 import org.springframework.security.web.webauthn.api.PublicKeyCredentialCreationOptions;
 import org.springframework.security.web.webauthn.jackson.WebauthnJacksonModule;
 import org.springframework.security.web.webauthn.registration.HttpSessionPublicKeyCredentialCreationOptionsRepository;
+import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
+import org.springframework.security.web.savedrequest.RequestCache;
 import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -27,7 +31,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.util.Map;
 
 /**
- * Registration and removal of passkeys (#108, docs/SPEC-passkey-second-factor.md §4.1, §5). The access rules are in
+ * Pages, registration and removal of passkeys (#108, docs/SPEC-passkey-second-factor.md §4.1, §5). The access rules are in
  * {@code PasskeySecurityConfig}; the assertion itself is handled by the framework's filters.
  */
 @Controller
@@ -42,11 +46,26 @@ public class PasskeyController {
     private final HttpSessionPublicKeyCredentialCreationOptionsRepository creationOptions =
             new HttpSessionPublicKeyCredentialCreationOptionsRepository();
 
+    private final RequestCache requestCache = new HttpSessionRequestCache();
+
     record OptionsRequest(String code) {
     }
 
     record RegistrationRequest(String code, String name,
                                PublicKeyCredential<AuthenticatorAttestationResponse> credential) {
+    }
+
+    @GetMapping("/login/passkey")
+    public String stepUpPage(Authentication user, HttpServletRequest request, HttpServletResponse response, Model model) {
+        model.addAttribute("registered", !passkeys.list(user.getName()).isEmpty());
+        model.addAttribute("waiting", requestCache.getRequest(request, response) != null);
+        return "passkey-step-up";
+    }
+
+    @GetMapping("/account/passkeys")
+    public String accountPage(Authentication user, Model model) {
+        model.addAttribute("passkeys", passkeys.list(user.getName()));
+        return "passkeys";
     }
 
     @PostMapping(value = "/account/passkeys/options", consumes = MediaType.APPLICATION_JSON_VALUE)

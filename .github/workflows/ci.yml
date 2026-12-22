@@ -34,6 +34,26 @@ jobs:
       - name: Run tests
         run: ./mvnw verify
 
+  # The passkey pages in headless Chrome with a virtual authenticator (#108). A job of its own, so a browser problem
+  # neither slows down nor fails `test`. Chrome and ChromeDriver come with the runner image.
+  browser-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Run the browser test
+        run: ./mvnw test -Dtest=PasskeyBrowserTest -DexcludedGroups=
+
   # Allowlist over the parsed YAML (.github/scripts/check_action_pins.py, same script as
   # device-service): every `uses:` must be a local action, `owner/repo[/path]@<40-hex SHA>`,
   # or `docker://…@sha256:<64-hex>`. Comments can neither hide nor satisfy a reference.

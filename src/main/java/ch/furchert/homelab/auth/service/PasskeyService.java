@@ -25,6 +25,10 @@ import org.springframework.security.web.webauthn.management.WebAuthnRelyingParty
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -38,11 +42,29 @@ import java.util.Map;
 public class PasskeyService {
 
     static final int MAX_NAME_LENGTH = 64;
+    private static final DateTimeFormatter TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC);
 
     private final PasskeyEnrolmentCodeRepository enrolmentCodes;
     private final PublicKeyCredentialUserEntityRepository userEntities;
     private final UserCredentialRepository credentials;
     private final WebAuthnRelyingPartyOperations relyingParty;
+
+    /** What the page shows; {@code id} is for the remove button only. */
+    public record PasskeyView(String id, String name, boolean synchronised, String created, String lastUsed) {
+    }
+
+    public List<PasskeyView> list(String username) {
+        PublicKeyCredentialUserEntity own = userEntities.findByUsername(username);
+        if (own == null) {
+            return List.of();
+        }
+        return credentials.findByUserId(own.getId()).stream()
+                .sorted(Comparator.comparing(CredentialRecord::getCreated))
+                .map(passkey -> new PasskeyView(passkey.getCredentialId().toBase64UrlString(), passkey.getLabel(),
+                        passkey.isBackupEligible(), TIME.format(passkey.getCreated()), TIME.format(passkey.getLastUsed())))
+                .toList();
+    }
 
     /** The code is checked but not used up, so a cancelled browser dialog can be repeated. */
     public PublicKeyCredentialCreationOptions creationOptions(Authentication user, String code) {
