@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** #108, docs/SPEC-passkey-second-factor.md §5.3 and §6: access, headers and content of the passkey pages. */
@@ -71,7 +71,7 @@ class PasskeyPagesIntegrationTest extends AbstractIntegrationTest {
     void thePagesNeedAPasswordSession() throws Exception {
         for (String path : PAGES) {
             mockMvc.perform(get(path).accept(MediaType.TEXT_HTML)).andExpect(status().isFound())
-                    .andExpect(redirectedUrlPattern("**/login"));
+                    .andExpect(redirectedUrl("/login"));
         }
     }
 
