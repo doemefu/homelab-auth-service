@@ -3,15 +3,21 @@ package ch.furchert.homelab.auth.config;
 import ch.furchert.homelab.auth.service.PasskeyFeature;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.bind.BindException;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.io.FileSystemResource;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * #108: the real {@code src/main/resources/application.yaml} (the test classpath shadows it) keeps passkeys off,
@@ -35,6 +41,15 @@ class ProductionYamlPasskeyTest {
     @Test
     void passkeysAreOffByDefault() {
         assertThat(passkey().isEnabled()).isFalse();
+    }
+
+    /** Spec §9.2: a wrong value never counts as "off", an empty one included. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "ture"})
+    void aSwitchThatIsNotABooleanIsRefused(String value) {
+        env.getPropertySources().addFirst(new MapPropertySource("fake-env", Map.of("PASSKEY_ENABLED", value)));
+        assertThatThrownBy(this::passkey).isInstanceOf(BindException.class)
+                .hasStackTraceContaining("app.passkey.enabled");
     }
 
     @Test

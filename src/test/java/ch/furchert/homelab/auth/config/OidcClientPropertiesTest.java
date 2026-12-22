@@ -1,9 +1,12 @@
 package ch.furchert.homelab.auth.config;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.test.context.TestPropertySource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,5 +63,19 @@ class OidcClientPropertiesTest {
     void loadsScopes() {
         assertThat(props.getClients().getFirst().getScopes())
                 .containsExactlyInAnyOrder("openid", "profile", "email");
+    }
+
+    /** #108, docs/SPEC-passkey-second-factor.md §9.2: the new pod does not become ready, so the old one stays. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "ture"})
+    void aPasskeyRequirementThatIsNotABooleanStopsTheStartUp(String value) {
+        new ApplicationContextRunner().withUserConfiguration(Config.class)
+                .withPropertyValues("app.oidc.clients[0].client-id=flagged",
+                        "app.oidc.clients[0].require-passkey=" + value)
+                .run(context -> assertThat(context).hasFailed());
+        new ApplicationContextRunner().withUserConfiguration(Config.class)
+                .withPropertyValues("app.oidc.clients[0].client-id=flagged",
+                        "app.oidc.clients[0].require-passkey=true")
+                .run(context -> assertThat(context).hasNotFailed());
     }
 }
