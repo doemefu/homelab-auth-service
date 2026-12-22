@@ -45,6 +45,8 @@ Apply: `ansible-playbook infra/playbooks/40_platform.yml`
 3. Flux CD detects new `main-YYYYMMDDTHHmmss` tag
 4. Flux CD updates `k8s/deployment.yaml` and rolls out automatically
 
+A push whose commits since the last successful run change only root `*.md` files, `docs/`, `.claude/`, `k8s/`, `LICENSE`, issue templates, `dependabot.yml` or the CI and CodeQL workflows runs the tests but builds no image, so nothing restarts (`.github/scripts/image_build_needed.py`, #99). To force a build: `gh workflow run build.yml --ref main`.
+
 **Manual Flux operations:**
 ```bash
 flux get kustomizations -n flux-system
