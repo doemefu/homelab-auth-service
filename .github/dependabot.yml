@@ -19,7 +19,6 @@ updates:
       observability:
         patterns:
           - "org.springdoc*"
-          - "io.sentry*"
 
   - package-ecosystem: github-actions
     directory: "/"

@@ -22,8 +22,7 @@ import java.util.List;
  * </ul>
  * <p>
  * Security note: the create() response body contains a plaintext client secret
- * returned exactly once. Do not log the response body. Sentry is configured
- * (application.yaml) without HTTP body capture, so default breadcrumbs are safe.
+ * returned exactly once. Do not log the response body.
  */
 @RestController
 @RequestMapping("/api/v1/clients")

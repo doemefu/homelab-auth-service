@@ -85,6 +85,7 @@
 
 ### Removed
 
+- Sentry (doemefu/homelab#339): the unused `sentry-spring-boot-4` dependency, its configuration and the `SENTRY_DSN` variable. Errors are in the pod log as before.
 - jjwt dependency (`io.jsonwebtoken:jjwt-*`)
 - `RefreshToken` entity and `RefreshTokenRepository`
 - `JwtService`, `JwtAuthenticationFilter`

@@ -142,7 +142,6 @@ See [INTERFACES.md §2](./INTERFACES.md) for the payload and configuration.
 | **ORM** | Spring Data JPA (Hibernate) |
 | **API Docs** | SpringDoc OpenAPI 3.3.0 |
 | **Templating** | Thymeleaf (login page) |
-| **Error Tracking** | Sentry (optional) |
 | **Container** | Multi-arch Docker (linux/amd64 + linux/arm64) |
 
 ---

@@ -150,7 +150,7 @@ No env vars added — device secrets are generated, not configured.
 |------|------------|
 | Seeder overwrites manual `psql` edits to SSO clients | Seeder uses `findByClientId` and skips if present. Document that post-bootstrap edits to SSO clients must use `psql` *or* the admin API, not `application.yaml`. |
 | `client_kind` column drifts from grant type | Add an integration test that asserts every `client_credentials`-only client has `client_kind='device'`. |
-| Plaintext secret in HTTP response logs | Add `@JsonIgnore`-style precaution in the controller logging filter; ensure Sentry breadcrumbs don't include response bodies for `/api/v1/clients`. |
+| Plaintext secret in HTTP response logs | Add `@JsonIgnore`-style precaution in the controller logging filter for `/api/v1/clients`. |
 | Long-lived bcrypt cost on Pi | bcrypt strength 10 is fine; profile if device fleet > 50. |
 
 ---
