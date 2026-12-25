@@ -173,6 +173,8 @@ app:
     prefix48: { max-failures: 120, window: 15m, lock-duration: 15m }
     # A known device passes the keys above within this limit; over it, it is treated like any other browser.
     device: { max-failures: 10, window: 15m, lock-duration: 15m }
+    # The devices of one user from before the last change of the account share this limit as well.
+    devices-before-change: { max-failures: 30, window: 15m, lock-duration: 15m }
     password-change: { max-failures: 10, window: 15m, lock-duration: 5m }
     client: { max-failures: 10, window: 5m, lock-duration: 5m }
     # All sources of one client_id (the IP header can be forged in-cluster): strict mode, 1 failure per source.

@@ -3,6 +3,7 @@ package ch.furchert.homelab.auth.security;
 import ch.furchert.homelab.auth.config.LoginEventProperties;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.repository.UserRepository.IdAndSignInValidFrom;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -12,16 +13,18 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.FactorGrantedAuthority;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -46,13 +49,23 @@ class KnownDevicesTest {
     @BeforeEach
     void setUp() {
         devices = knownDevices(KEY);
-        when(users.findIdByUsername("alex")).thenReturn(Optional.of(7L));
-        when(users.findIdByUsername("kim")).thenReturn(Optional.of(8L));
+        user("alex", 7L, Instant.EPOCH);
+        user("kim", 8L, Instant.EPOCH);
+    }
+
+    private void user(String name, long id, Instant signInValidFrom) {
+        when(users.findIdByUsername(name)).thenReturn(Optional.of(id));
+        when(users.findIdAndSignInValidFrom(name)).thenReturn(Optional.of(new IdAndSignInValidFrom(id, signInValidFrom)));
+    }
+
+    private Authentication signInOf(String username) {
+        return new TestingAuthenticationToken(username, null, List.of(FactorGrantedAuthority
+                .withAuthority(FactorGrantedAuthority.PASSWORD_AUTHORITY).issuedAt(clock.instant()).build()));
     }
 
     private String signIn(KnownDevices at, String username) {
         MockHttpServletResponse response = new MockHttpServletResponse();
-        at.remember(response, username);
+        at.remember(response, signInOf(username));
         return response.getCookie(KnownDevices.COOKIE).getValue();
     }
 
@@ -65,7 +78,7 @@ class KnownDevicesTest {
     @Test
     void theCookieIsForThisHostOverTlsOnly() {
         MockHttpServletResponse response = new MockHttpServletResponse();
-        devices.remember(response, "alex");
+        devices.remember(response, signInOf("alex"));
         assertThat(response.getHeader("Set-Cookie")).startsWith("__Host-known-device=1.7.")
                 .contains("; Path=/;").contains("Max-Age=15552000").contains("; Secure").contains("; HttpOnly")
                 .contains("; SameSite=Lax").doesNotContain("Domain").doesNotContain("alex");
@@ -74,7 +87,7 @@ class KnownDevicesTest {
     @Test
     void recognisesTheDeviceOnlyForTheUserWhoSignedIn() {
         String cookie = signIn(devices, "alex");
-        assertThat(devices.recognise(with(cookie), "alex")).isEqualTo(cookie);
+        assertThat(devices.recognise(with(cookie), "alex")).isEqualTo(new KnownDevices.KnownDevice(cookie, 7, false));
         assertThat(devices.recognise(with(cookie), "kim")).isNull();
         assertThat(devices.recognise(with(cookie), "nobody")).isNull();
         assertThat(devices.recognise(new MockHttpServletRequest(), "alex")).isNull();
@@ -83,8 +96,33 @@ class KnownDevicesTest {
     @Test
     void aLaterHolderOfTheNameIsAnotherUser() {
         String cookie = signIn(devices, "alex");
-        when(users.findIdByUsername("alex")).thenReturn(Optional.of(9L));
+        user("alex", 9L, Instant.EPOCH);
         assertThat(devices.recognise(with(cookie), "alex")).isNull();
+    }
+
+    @Test
+    void tellsWhetherTheSignInWasBeforeTheLastChangeOfTheAccount() {
+        String cookie = signIn(devices, "alex");
+        Instant signedInAt = clock.instant();
+        user("alex", 7L, signedInAt);
+        assertThat(devices.recognise(with(cookie), "alex").beforeAccountChange()).isFalse();
+        user("alex", 7L, signedInAt.plusMillis(1));   // the same second counts as before
+        assertThat(devices.recognise(with(cookie), "alex").beforeAccountChange()).isTrue();
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(devices.recognise(with(signIn(devices, "alex")), "alex").beforeAccountChange()).isFalse();
+    }
+
+    /** The account can change between the check of the password and the answer. */
+    @Test
+    void theCookieHasTheTimeOfThePasswordCheck() {
+        Authentication signIn = signInOf("alex");
+        clock.advance(Duration.ofSeconds(2));
+        user("alex", 7L, clock.instant());
+        clock.advance(Duration.ofSeconds(2));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        devices.remember(response, signIn);
+        String cookie = response.getCookie(KnownDevices.COOKIE).getValue();
+        assertThat(devices.recognise(with(cookie), "alex").beforeAccountChange()).isTrue();
     }
 
     @Test
@@ -103,7 +141,7 @@ class KnownDevicesTest {
                 "1.7." + parts[2] + "." + "A".repeat(43), "x".repeat(8000))) {
             assertThat(strict.recognise(with(changed), "alex")).as(changed).isNull();
         }
-        verify(unused, never()).findIdByUsername(any());
+        verifyNoInteractions(unused);
     }
 
     @Test
@@ -137,8 +175,9 @@ class KnownDevicesTest {
     void aFailingDatabaseCostsTheExemptionButNotTheLogin(CapturedOutput out) {
         String cookie = signIn(devices, "alex");
         when(users.findIdByUsername("alex")).thenThrow(new QueryTimeoutException("timeout for alex"));
+        when(users.findIdAndSignInValidFrom("alex")).thenThrow(new QueryTimeoutException("timeout for alex"));
         MockHttpServletResponse response = new MockHttpServletResponse();
-        devices.remember(response, "alex");
+        devices.remember(response, signInOf("alex"));
         assertThat(response.getCookie(KnownDevices.COOKIE)).isNull();
         assertThat(devices.recognise(with(cookie), "alex")).isNull();
         assertThat(out.getAll()).contains("Known device not checked: QueryTimeoutException")

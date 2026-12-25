@@ -2,6 +2,7 @@ package ch.furchert.homelab.auth.security;
 
 import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties.Limits;
+import ch.furchert.homelab.auth.security.KnownDevices.KnownDevice;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -47,14 +48,16 @@ import java.util.concurrent.atomic.AtomicLong;
  *   and one per client IP (IPv6 aggregated to its /64). IPv6 has two more keys: a /56 locks like a client IP,
  *   with a higher limit, and a /48 over its limit puts its /56 networks into strict mode (below). An attempt
  *   from a known device of the user ({@link KnownDevices}) passes all of them. It has a limit of its own;
- *   after that it is treated like any other attempt until the limit's lock ends.</li>
+ *   after that it is treated like any other attempt until the limit's lock ends. The devices of one user from
+ *   before the last change of the account share a second limit, which a success does not reset; after it they
+ *   are all treated like any other, while a device from after the change keeps its exemption.</li>
  *   <li>Current password in the password change ({@code UserService}): one key per user id, independent of
  *   the form login.</li>
  *   <li>Client authentication ({@link ThrottlingClientSecretAuthenticationProvider}): one key per
  *   (client IP, client_id). A secret that has authenticated this client before ({@link KnownClientSecrets})
  *   passes the lock from every network, so nobody else can lock the client out. Only when a pair has been
- *   rejected {@code max-rejections-per-lock} times within one lock or window, everything from that pair is
- *   rejected until it ends, so the number of secrets that can be tried is bounded. The client IP comes
+ *   rejected {@code max-rejections-per-lock} times within one lock or window, a known secret is rejected as
+ *   well while the pair is locked or full, so the number of secrets that can be tried is bounded. The client IP comes
  *   from a header that callers inside the cluster can forge, so a second, IP-independent key per client_id
  *   counts failures from all sources: past its threshold the client is in strict mode, where each tracked
  *   source gets one attempt at a time and is rejected after one failure until its window ends, without a
@@ -92,7 +95,8 @@ public class LoginThrottle {
 
     enum Kind {
         USER("username", false), IP("client IP", true), IP56("client network (/56)", true),
-        IP48("client network (/48)", true), DEVICE("known device", false), PASSWORD("current password", false),
+        IP48("client network (/48)", true), DEVICE("known device", false),
+        DEVICES_BEFORE_CHANGE("known devices from before an account change", true), PASSWORD("current password", false),
         CLIENT("client", false), CLIENT_ID("client id (all sources)", true);
 
         final String label;
@@ -134,7 +138,7 @@ public class LoginThrottle {
     private record Slot(Kind kind, Key key, boolean overflow) {
     }
 
-    private record Reservation(boolean admitted, Slot slot, boolean lockedAtAcquire, Duration retryAfter) {
+    private record Reservation(boolean admitted, Slot slot, Duration retryAfter) {
     }
 
     /** Handle of one admitted attempt; only its first {@link #complete} counts. */
@@ -222,7 +226,7 @@ public class LoginThrottle {
     // ---- form login -------------------------------------------------------------------------------
 
     /** @param device what {@link KnownDevices#recognise} returned for this username; null for none */
-    public Admission acquireLogin(String username, String clientIp, @Nullable String device) {
+    public Admission acquireLogin(String username, String clientIp, @Nullable KnownDevice device) {
         if (!isEnabled()) {
             return unlimited();
         }
@@ -232,10 +236,9 @@ public class LoginThrottle {
         if (network == null) {
             warnOnce(missingIpWarned, "no client IP; only the username key applies");
         }
-        List<Slot> slots = new ArrayList<>(5);
-        // Over the device's own limit the attempt goes on without an exemption.
-        boolean known = device != null
-                && passes(slots, new Demand(Kind.DEVICE, key("device", device), Exemption.NONE, false), now) == null;
+        List<Slot> slots = new ArrayList<>(6);
+        // Over a limit of its devices the attempt goes on without an exemption.
+        boolean known = device != null && passesAsDevice(slots, device, now);
         // The failures of a known device count for the other keys too; it only passes them.
         Exemption exemption = known ? Exemption.FULL : Exemption.NONE;
         List<Demand> demands = new ArrayList<>(4);
@@ -258,6 +261,19 @@ public class LoginThrottle {
             }
         }
         return new Admission(true, new Ticket(slots), Duration.ZERO, known);
+    }
+
+    private boolean passesAsDevice(List<Slot> slots, KnownDevice device, long now) {
+        if (passes(slots, new Demand(Kind.DEVICE, key("device", device.id()), Exemption.NONE, false), now) != null) {
+            return false;
+        }
+        if (device.beforeAccountChange() && passes(slots, new Demand(Kind.DEVICES_BEFORE_CHANGE,
+                key("devices-before-change", Long.toString(device.userId())), Exemption.NONE, false), now) != null) {
+            release(slots, now);
+            slots.clear();
+            return false;
+        }
+        return true;
     }
 
     /** Reserves the slot and adds it to the list. Returns null, or the time to wait when the key rejects. */
@@ -340,15 +356,15 @@ public class LoginThrottle {
             warnOnce(missingIpWarned, "no client IP; client keys fall back to one key per client id");
         }
         String fingerprint = presentedSecret == null ? null : knownSecrets.fingerprint(clientId, presentedSecret);
+        Key clientIdKey = key("client-id", clientId);
+        boolean strict = isLocked(Kind.CLIENT_ID, clientIdKey, now);
         if (fingerprint != null && knownSecrets.isKnown(clientId, fingerprint)) {
             // Not bounded here by attempts in flight: others could use them up. HashingGate has a bound per client.
-            Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.KNOWN_SECRET, false);
+            Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.KNOWN_SECRET, strict);
             return r.admitted()
                     ? new Admission(true, new Ticket(List.of(r.slot()), clientId, fingerprint, true), Duration.ZERO, true)
                     : new Admission(false, null, r.retryAfter(), false);
         }
-        Key clientIdKey = key("client-id", clientId);
-        boolean strict = isLocked(Kind.CLIENT_ID, clientIdKey, now);
         Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.NONE, strict);
         if (!r.admitted()) {
             return new Admission(false, null, r.retryAfter(), false);
@@ -469,6 +485,7 @@ public class LoginThrottle {
             case IP56 -> properties.getPrefix56();
             case IP48 -> properties.getPrefix48();
             case DEVICE -> properties.getDevice();
+            case DEVICES_BEFORE_CHANGE -> properties.getDevicesBeforeChange();
             case PASSWORD -> properties.getPasswordChange();
             case CLIENT -> properties.getClient();
             case CLIENT_ID -> properties.getClientId();
@@ -520,25 +537,33 @@ public class LoginThrottle {
             boolean full = c.failures() + c.inFlight() >= (strict && !overflowSlot ? 1 : max);
             boolean reject = switch (exemption) {
                 case NONE -> locked || full;
-                case KNOWN_SECRET -> !overflowSlot && c.rejections() >= properties.getMaxRejectionsPerLock();
+                case KNOWN_SECRET -> !overflowSlot && (locked || full)
+                        && c.rejections() >= properties.getMaxRejectionsPerLock();
                 case FULL -> false;
             };
             if (reject) {
-                (locked ? rejectedLocked : overflowSlot ? rejectedOverflow
-                        : strict ? rejectedStrict : rejectedInFlight).get(kind).incrementAndGet();
+                if (!grantsExemption(kind)) {
+                    (locked ? rejectedLocked : overflowSlot ? rejectedOverflow
+                            : strict ? rejectedStrict : rejectedInFlight).get(kind).incrementAndGet();
+                }
                 Duration retry = locked ? Duration.ofMillis(c.lockedUntil() - now)
                         : c.failures() > 0
                         ? Duration.ofMillis(Math.max(1000, c.windowStart() + limits.getWindow().toMillis() - now))
                         : Duration.ofSeconds(1);
-                out[0] = new Reservation(false, null, locked, retry);
+                out[0] = new Reservation(false, null, retry);
                 return c.idleAt(now) ? null : new Counter(c.failures(), c.inFlight(), c.windowStart(),
                         c.lockedUntil(), c.rejections() + 1);
             }
-            out[0] = new Reservation(true, new Slot(kind, slotKey, overflowSlot), locked, Duration.ZERO);
+            out[0] = new Reservation(true, new Slot(kind, slotKey, overflowSlot), Duration.ZERO);
             return new Counter(c.failures(), c.inFlight() + 1, c.windowStart(),
                     overflowSlot ? 0 : c.lockedUntil(), c.rejections());
         });
         return out[0];
+    }
+
+    /** A refusal of these keys costs the exemption, not the attempt, so it is no rejection. */
+    private static boolean grantsExemption(Kind kind) {
+        return kind == Kind.DEVICE || kind == Kind.DEVICES_BEFORE_CHANGE;
     }
 
     /** Same failure threshold as the kind, but a 60 s window and no lock (see reserve/completeSlot). */

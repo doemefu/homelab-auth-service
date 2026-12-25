@@ -38,6 +38,7 @@ class ProductionYamlLoginThrottleTest {
         assertThat(p.getPrefix56().getMaxFailures()).isEqualTo(40);
         assertThat(p.getPrefix48().getMaxFailures()).isEqualTo(120);
         assertThat(p.getDevice().getMaxFailures()).isEqualTo(10);
+        assertThat(p.getDevicesBeforeChange().getMaxFailures()).isEqualTo(30);
         assertThat(p.getPasswordChange().getMaxFailures()).isEqualTo(10);
         assertThat(p.getPasswordChange().getLockDuration()).isEqualTo(Duration.ofMinutes(5));
         assertThat(p.getClient().getMaxFailures()).isEqualTo(10);

@@ -118,10 +118,9 @@ public class AuthorizationServerConfig {
                                             return provider;
                                         }
                                         // Cost-10 client-secret encoder, not the user-password bean (#150):
-                                        // SAS re-encodes a secret whose cost is below the encoder's.
-                                        secret.setPasswordEncoder(clientSecretEncoder.encoder());
-                                        return new ThrottlingClientSecretAuthenticationProvider(
-                                                secret, loginThrottle, hashingGate, registeredClientRepository);
+                                        // a secret whose cost is below the encoder's is re-encoded.
+                                        return new ThrottlingClientSecretAuthenticationProvider(secret, loginThrottle,
+                                                hashingGate, registeredClientRepository, clientSecretEncoder.encoder());
                                     });
                                     // Fail start-up rather than run without the client throttle.
                                     Assert.state(providers.stream().anyMatch(

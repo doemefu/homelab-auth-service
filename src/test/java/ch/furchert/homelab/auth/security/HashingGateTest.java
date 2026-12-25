@@ -195,6 +195,21 @@ class HashingGateTest {
     }
 
     @Test
+    void aHashThatCanBeLeftOutRunsOnlyWhenAPermitIsFree() {
+        try (HashingGate.Scope _ = gate.useIfFree(Lane.RESERVED)) {
+            assertThat(gate.run(Lane.LOGIN, () -> "hash")).isEqualTo("hash");
+            occupy(Lane.RESERVED, 1);
+            CompletableFuture<Void> refused = CompletableFuture.runAsync(() -> {
+                try (HashingGate.Scope _ = gate.useIfFree(Lane.RESERVED)) {
+                    gate.run(Lane.LOGIN, () -> "hash");
+                }
+            }, threads);
+            // Ends by itself although the permit is still taken.
+            assertThatThrownBy(() -> refused.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(TooManyRequestsException.class);
+        }
+    }
+
+    @Test
     void aScopeEndsWithItsBlockAndRestoresTheOuterOne() {
         occupy(Lane.RESERVED, 1);
         properties.getReserved().setMaxWaiting(0);

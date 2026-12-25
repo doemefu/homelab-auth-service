@@ -2,6 +2,7 @@ package ch.furchert.homelab.auth.security;
 
 import ch.furchert.homelab.auth.AbstractIntegrationTest;
 import ch.furchert.homelab.auth.config.HashingGateProperties;
+import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.repository.UserRepository;
@@ -16,7 +17,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
@@ -28,12 +33,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
@@ -57,6 +64,8 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
     @Autowired
     LoginThrottle throttle;
     @Autowired
+    LoginThrottleProperties throttleProperties;
+    @Autowired
     UserRepository users;
     @Autowired
     PasswordEncoder passwordEncoder;
@@ -64,9 +73,16 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
     DataSource dataSource;
     @Autowired
     ApplicationContext context;
+    @Autowired
+    KnownDevices knownDevices;
+    @Autowired
+    KnownClientSecrets knownSecrets;
+    @Autowired
+    JdbcTemplate jdbc;
 
     private final CountDownLatch release = new CountDownLatch(1);
     private ExecutorService threads;
+    private LoginThrottleProperties.Limits userLimits;
     private String username;
     private long id;
 
@@ -87,6 +103,7 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
     @BeforeEach
     void setUp() {
         throttle.clear();
+        userLimits = throttleProperties.getUser();
         lanes().forEach(lane -> lane.setMaxWait(Duration.ofSeconds(20)));
         threads = Executors.newCachedThreadPool();
         username = "hg-" + UUID.randomUUID();
@@ -98,6 +115,7 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
         release.countDown();
         threads.shutdown();
         assertThat(threads.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        throttleProperties.setUser(userLimits);
         HashingGateProperties defaults = new HashingGateProperties();
         properties.setLogin(defaults.getLogin());
         properties.setReserved(defaults.getReserved());
@@ -124,15 +142,47 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
     private void occupy(Lane lane) {
         int permits = gate.freePermits(lane);
         for (int i = 0; i < permits; i++) {
-            threads.execute(() -> gate.run(lane, () -> {
-                try {
-                    return release.await(60, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    throw new IllegalStateException(e);
-                }
-            }));
+            hashUntil(release, lane);
         }
         await(() -> gate.freePermits(lane) == 0);
+    }
+
+    private void hashUntil(CountDownLatch end, Lane lane) {
+        threads.execute(() -> gate.run(lane, () -> {
+            try {
+                return end.await(60, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        }));
+    }
+
+    private CompletableFuture<MvcResult> inBackground(Callable<MvcResult> request) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return request.call();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }, threads);
+    }
+
+    /** The cookie of a sign-in at that time. */
+    private Cookie deviceFrom(Instant signedInAt) {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        knownDevices.remember(response, new TestingAuthenticationToken(username, null, List.of(FactorGrantedAuthority
+                .withAuthority(FactorGrantedAuthority.PASSWORD_AUTHORITY).issuedAt(signedInAt).build())));
+        return response.getCookie(KnownDevices.COOKIE);
+    }
+
+    private void changeAccountAt(Instant time) {
+        User user = users.findById(id).orElseThrow();
+        user.setSignInValidFrom(time);
+        users.save(user);
+    }
+
+    private boolean isKnown(String secret) {
+        return knownSecrets.isKnown("claude-mcp-hub", knownSecrets.fingerprint("claude-mcp-hub", secret));
     }
 
     /** All permits taken and no place to wait. */
@@ -261,6 +311,92 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
         assertThat(target(login(username, PASSWORD))).isEqualTo("/login?signed-in");   // the form is not affected
     }
 
+    @Test
+    void devicesFromBeforeAnAccountChangeShareALimitAndNewerOnesDoNot() throws Exception {
+        throttleProperties.setUser(new LoginThrottleProperties().getUser());   // the test configuration has no limit
+        Instant now = Instant.now();
+        changeAccountAt(now.minus(Duration.ofHours(1)));
+        for (int i = 0; i < 40; i++) {
+            Cookie before = deviceFrom(now.minus(Duration.ofHours(2)).minusSeconds(i));
+            // The username is locked after 10 failures, so from the 31st on nothing is checked.
+            assertThat(target(login(username, "wrong", before))).as("attempt %d", i)
+                    .isEqualTo(i < 30 ? "/login?error" : "/login?throttled");
+        }
+        assertThat(target(login(username, PASSWORD, deviceFrom(now)))).isEqualTo("/login?signed-in");
+    }
+
+    @Test
+    void devicesFromBeforeAnAccountChangeLeaveTheWaitingPlacesToNewerOnes() throws Exception {
+        Instant now = Instant.now();
+        changeAccountAt(now.minus(Duration.ofHours(1)));
+        occupy(Lane.RESERVED);
+        for (int i = 0; i < 2; i++) {
+            Cookie before = deviceFrom(now.minus(Duration.ofHours(2)).minusSeconds(i));
+            inBackground(() -> login(username, "wrong", before));
+        }
+        await(() -> gate.waiting(Lane.RESERVED) == 2);
+        assertThat(target(login(username, "wrong", deviceFrom(now.minus(Duration.ofHours(3))))))
+                .isEqualTo("/login?throttled");
+
+        CompletableFuture<MvcResult> newer = inBackground(() -> login(username, PASSWORD, deviceFrom(now)));
+        await(() -> gate.waiting(Lane.RESERVED) == 3);
+        release.countDown();
+        assertThat(target(newer.get(30, TimeUnit.SECONDS))).isEqualTo("/login?signed-in");
+    }
+
+    @Test
+    void aKnownClientWithoutAPermitGets429AndStaysKnown() throws Exception {
+        client("/oauth2/introspect", "hub-secret");
+        assertThat(isKnown("hub-secret")).isTrue();
+        int entries = throttle.trackedEntries();
+        fill(Lane.KNOWN_CLIENT);
+        MvcResult refused = client("/oauth2/introspect", "hub-secret");
+        assertThat(refused.getResponse().getStatus()).isEqualTo(429);
+        assertThat(refused.getResponse().getHeader("Retry-After")).isEqualTo("20");
+        assertThat(throttle.trackedEntries()).isEqualTo(entries);
+        assertThat(isKnown("hub-secret")).isTrue();
+    }
+
+    @Test
+    void fourRequestsOfOneKnownClientWaitAndTheNextIsRefused() throws Exception {
+        client("/oauth2/introspect", "hub-secret");
+        occupy(Lane.KNOWN_CLIENT);
+        List<CompletableFuture<MvcResult>> waiting = Stream.generate(
+                () -> inBackground(() -> client("/oauth2/introspect", "hub-secret"))).limit(4).toList();
+        await(() -> gate.waiting(Lane.KNOWN_CLIENT) == 4);
+        assertThat(client("/oauth2/introspect", "hub-secret").getResponse().getStatus()).isEqualTo(429);
+        release.countDown();
+        for (CompletableFuture<MvcResult> request : waiting) {
+            assertThat(request.get(30, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+        }
+    }
+
+    /** The next request is already in the queue when the secret was checked, so there is no permit for a second hash. */
+    @Test
+    void aCorrectClientSecretIsAcceptedWhenItCannotBeReEncodedNow() throws Exception {
+        jdbc.update("UPDATE oauth2_registered_client SET client_secret = '{noop}hub-secret' WHERE client_id = 'claude-mcp-hub'");
+        CountDownLatch first = new CountDownLatch(1);
+        hashUntil(first, Lane.UNKNOWN_CLIENT);
+        await(() -> gate.freePermits(Lane.UNKNOWN_CLIENT) == 0);
+        CompletableFuture<MvcResult> request = inBackground(() -> client("/oauth2/introspect", "hub-secret"));
+        await(() -> gate.waiting(Lane.UNKNOWN_CLIENT) == 1);
+        hashUntil(release, Lane.UNKNOWN_CLIENT);
+        await(() -> gate.waiting(Lane.UNKNOWN_CLIENT) == 2);
+
+        first.countDown();
+        assertThat(request.get(30, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+        assertThat(storedHubSecret()).isEqualTo("{noop}hub-secret");
+        assertThat(isKnown("hub-secret")).isTrue();
+
+        assertThat(client("/oauth2/introspect", "hub-secret").getResponse().getStatus()).isEqualTo(200);
+        assertThat(storedHubSecret()).startsWith("{bcrypt}$2a$10$");
+    }
+
+    private String storedHubSecret() {
+        return jdbc.queryForObject("SELECT client_secret FROM oauth2_registered_client WHERE client_id = 'claude-mcp-hub'",
+                String.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"login", "login-unknown", "login-inactive", "change", "token", "introspect", "revoke"})
     void aWaitingRequestHoldsNoDatabaseConnection(String flow) throws Exception {
@@ -269,19 +405,13 @@ class HashingGateIntegrationTest extends AbstractIntegrationTest {
         Lane lane = flow.startsWith("login") ? Lane.LOGIN : "change".equals(flow) ? Lane.RESERVED : Lane.UNKNOWN_CLIENT;
         occupy(lane);
 
-        CompletableFuture<MvcResult> request = CompletableFuture.supplyAsync(() -> {
-            try {
-                return switch (flow) {
-                    case "login" -> login(username, PASSWORD);
-                    case "login-unknown" -> login("nobody", PASSWORD);
-                    case "login-inactive" -> login(inactive, PASSWORD);
-                    case "change" -> changeOwnPassword(PASSWORD);
-                    default -> client("/oauth2/" + flow, "hub-secret");
-                };
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
-        }, threads);
+        CompletableFuture<MvcResult> request = inBackground(() -> switch (flow) {
+            case "login" -> login(username, PASSWORD);
+            case "login-unknown" -> login("nobody", PASSWORD);
+            case "login-inactive" -> login(inactive, PASSWORD);
+            case "change" -> changeOwnPassword(PASSWORD);
+            default -> client("/oauth2/" + flow, "hub-secret");
+        });
         await(() -> gate.waiting(lane) == 1);
         HikariDataSource pool = dataSource.unwrap(HikariDataSource.class);
         await(() -> pool.getHikariPoolMXBean().getActiveConnections() == 0);

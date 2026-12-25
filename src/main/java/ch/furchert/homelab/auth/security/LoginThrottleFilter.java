@@ -47,14 +47,15 @@ public class LoginThrottleFilter extends OncePerRequestFilter {
         // Same parameter and trimming as UsernamePasswordAuthenticationFilter (query string or body).
         String submitted = request.getParameter("username");
         String username = submitted == null ? "" : submitted.trim();
-        LoginThrottle.Admission admission = throttle.acquireLogin(username, ClientIpResolver.resolve(request).ip(),
-                knownDevices.recognise(request, username));
+        KnownDevices.KnownDevice device = knownDevices.recognise(request, username);
+        LoginThrottle.Admission admission =
+                throttle.acquireLogin(username, ClientIpResolver.resolve(request).ip(), device);
         if (!admission.admitted()) {
             refuse(request, response);
             return;
         }
         try (HashingGate.Scope _ = admission.known()
-                ? hashingGate.use(HashingGate.Lane.RESERVED, "login:" + UsernameHmac.normalize(username))
+                ? hashingGate.use(HashingGate.Lane.RESERVED, waitingKey(device))
                 : hashingGate.use(HashingGate.Lane.LOGIN, null)) {
             chain.doFilter(request, response);
         } catch (TooManyRequestsException e) {
@@ -64,6 +65,11 @@ public class LoginThrottleFilter extends OncePerRequestFilter {
             throttle.complete(admission.ticket(),
                     outcome instanceof LoginThrottle.Outcome o ? o : LoginThrottle.Outcome.NONE);
         }
+    }
+
+    /** Devices from before a change of the account have waiting places of their own, apart from the newer ones. */
+    private static String waitingKey(KnownDevices.KnownDevice device) {
+        return (device.beforeAccountChange() ? "login-before-change:" : "login:") + device.userId();
     }
 
     private static void refuse(HttpServletRequest request, HttpServletResponse response) throws IOException {

@@ -54,6 +54,14 @@ public class LoginThrottleProperties {
     @NotNull
     private Limits device = new Limits(10, Duration.ofMinutes(15), Duration.ofMinutes(15));
 
+    /**
+     * Per user id: known devices from before the last change of the account (password, username, role, status) together,
+     * in addition to {@link #device}. When locked, all of them are treated like unknown ones; newer ones are not.
+     */
+    @Valid
+    @NotNull
+    private Limits devicesBeforeChange = new Limits(30, Duration.ofMinutes(15), Duration.ofMinutes(15));
+
     /** Per user id: the current password in a change of the own password. */
     @Valid
     @NotNull
@@ -75,7 +83,8 @@ public class LoginThrottleProperties {
 
     /**
      * After this many rejections of one (client IP, client_id) within one lock or window, also a known secret is
-     * rejected until it ends. High, because the genuine client can share the address with others.
+     * rejected while the pair rejects unknown ones, until the lock or window ends. High, because the genuine client can
+     * share the address with others.
      */
     @Positive
     private int maxRejectionsPerLock = 1000;

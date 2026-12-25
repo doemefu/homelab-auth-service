@@ -3,9 +3,11 @@ package ch.furchert.homelab.auth.security;
 import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.dao.DataAccessException;
 import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2Error;
@@ -53,14 +55,34 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
     private final LoginThrottle throttle;
     private final HashingGate hashingGate;
     private final RegisteredClientRepository registeredClients;
+    private final PasswordEncoder encoder;
 
+    /** @param encoder for the client secrets; it is set on the delegate as well */
     public ThrottlingClientSecretAuthenticationProvider(ClientSecretAuthenticationProvider delegate,
                                                          LoginThrottle throttle, HashingGate hashingGate,
-                                                         RegisteredClientRepository registeredClients) {
+                                                         RegisteredClientRepository registeredClients,
+                                                         PasswordEncoder encoder) {
         this.delegate = delegate;
         this.throttle = throttle;
         this.hashingGate = hashingGate;
         this.registeredClients = registeredClients;
+        this.encoder = encoder;
+        delegate.setPasswordEncoder(withoutUpgrade(encoder));
+    }
+
+    /** SAS would refuse a correct secret when there is no permit for its second hash; see {@link #reEncode}. */
+    private static PasswordEncoder withoutUpgrade(PasswordEncoder encoder) {
+        return new PasswordEncoder() {
+            @Override
+            public @Nullable String encode(@Nullable CharSequence secret) {
+                return encoder.encode(secret);
+            }
+
+            @Override
+            public boolean matches(@Nullable CharSequence secret, @Nullable String stored) {
+                return encoder.matches(secret, stored);
+            }
+        };
     }
 
     @Override
@@ -76,11 +98,13 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
             throw new ThrottledException(admission.retryAfter());
         }
         LoginThrottle.Outcome outcome = LoginThrottle.Outcome.NONE;
-        try (HashingGate.Scope _ = admission.known()
-                ? hashingGate.use(HashingGate.Lane.KNOWN_CLIENT, clientId)
-                : hashingGate.use(HashingGate.Lane.UNKNOWN_CLIENT, null)) {
+        HashingGate.Lane lane = admission.known() ? HashingGate.Lane.KNOWN_CLIENT : HashingGate.Lane.UNKNOWN_CLIENT;
+        try (HashingGate.Scope _ = hashingGate.use(lane, admission.known() ? clientId : null)) {
             Authentication result = delegate.authenticate(authentication);
             outcome = result != null ? LoginThrottle.Outcome.SUCCESS : LoginThrottle.Outcome.NONE;
+            if (result instanceof OAuth2ClientAuthenticationToken authenticated) {
+                reEncode(authenticated.getRegisteredClient(), secret, lane);
+            }
             return result;
         } catch (OAuth2AuthenticationException e) {
             if (OAuth2ErrorCodes.INVALID_CLIENT.equals(e.getError().getErrorCode()) && secretWasChecked(token)) {
@@ -92,6 +116,20 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
         } finally {
             throttle.complete(admission.ticket(), outcome);
         }
+    }
+
+    /** Stores an outdated secret ({noop}, lower cost) at the current cost, as SAS does, but only while a permit is free. */
+    private void reEncode(@Nullable RegisteredClient client, @Nullable String secret, HashingGate.Lane lane) {
+        if (client == null || secret == null || !encoder.upgradeEncoding(client.getClientSecret())) {
+            return;
+        }
+        String encoded;
+        try (HashingGate.Scope _ = hashingGate.useIfFree(lane)) {
+            encoded = encoder.encode(secret);
+        } catch (TooManyRequestsException e) {
+            return;   // at one of the next authentications
+        }
+        registeredClients.save(RegisteredClient.from(client).clientSecret(encoded).build());
     }
 
     @Override

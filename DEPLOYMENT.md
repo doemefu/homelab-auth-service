@@ -377,7 +377,7 @@ SQL
 # expected: UPDATE 1
 ```
 4. At once: restart the consumer so it reads the new plaintext (Flux apps: `kubectl -n apps delete pod -l app=<name>`).
-   A consumer that kept retrying the old secret may get `429` for up to 5 minutes ("Login throttle").
+   A consumer that kept retrying the old secret may get `429` until 5 minutes after the retries stop ("Login throttle").
 5. Verify with one login or token request of the client (and its logs show no `invalid_client`).
 6. The four shared-variable clients keep a `{noop}` configured value until homelab#154.
 
@@ -709,6 +709,7 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
 # Login throttle: client network (/56) locked for 900 s after 40 failed attempts
 # Login throttle: client network (/48) in strict mode for 900 s after 120 failed attempts (one failed attempt per /56)
 # Login throttle: known device locked for 900 s after 10 failed attempts
+# Login throttle: known devices from before an account change locked for 900 s after 30 failed attempts
 # Login throttle: current password locked for 300 s after 10 failed attempts
 # Login throttle: client 'device-service' locked for 300 s after 10 failed attempts
 # Login throttle: client 'device-service' in strict mode for 300 s after 50 failed attempts from all sources (one attempt at a time per source, rejected after one failure)
@@ -720,6 +721,11 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
   - In a browser in which the user has signed in during the last 180 days, the sign-in works in spite of the locks of
     the username and the network. After 10 wrong passwords there, that browser is treated like any other for up to
     15 minutes.
+  - After a change of the account (password, username, role or status), the browsers with an earlier sign-in share a
+    limit until the user signs in there again: after 30 wrong passwords in all of them together they are treated like
+    any other browser for 15 minutes, although the user did nothing wrong. This can happen between the password change
+    and the first sign-in with the new password. If the username is locked at the same time, raise
+    `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` ("Switches"); after one sign-in the browser has its own limit again.
   - In a new browser, or after the cookies were deleted, the user waits for the end of the lock: 5 minutes for the
     username, 15 minutes for the network. While others keep failing on that username, the lock returns, and the new
     browser waits as long as that goes on. Use a known browser, or raise `APP_LOGIN_THROTTLE_USER_MAX_FAILURES`
@@ -729,7 +735,10 @@ kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep 
 - **A password change answers `429`:** wait 5 minutes, or let an admin reset the password (not limited by this count).
 - **A client gets `429`:**
   - After a secret rotation: the new secret is not known before its first success, so a client that kept retrying with
-    the old one may wait for up to 5 minutes. It recovers by itself.
+    the old one waits until the lock of 5 minutes has ended. It recovers by itself only when the failures stop: as long
+    as something behind the same address still sends the old secret, the lock returns. Stop that sender, or raise
+    `APP_LOGIN_THROTTLE_CLIENT_MAX_FAILURES` or turn the throttle off ("Switches") until the client has authenticated
+    once with the new secret.
   - With a secret that has worked in the last 30 days: either more than 1000 requests from its own network were
     rejected within one lock (it ends after 5 minutes at the latest), or the client sent more than 5 requests at the
     same time (`KNOWN_CLIENT` in the "Hashing gate" WARN); it should repeat them after `Retry-After`.
@@ -856,7 +865,7 @@ Common: Insufficient CPU/memory, nodeSelector mismatch, image not available for 
   verifies. Every password check does the work of one hash at the configured cost, whatever the cost of the stored
   hash, also for unknown and inactive users. Only a hash with a higher cost than configured takes longer, so after
   lowering `APP_PASSWORD_BCRYPT_STRENGTH` the difference stays until these passwords are changed. When the hashing gate
-  is busy, the re-encoding waits for a later login.
+  is busy, the re-encoding waits for a later login, that of a client secret for a later authentication.
 - **Measure before deploying** (owner, once): bcrypt time on raspi4, the slowest node auth-service can run on. On
   raspi4 (`apache2-utils`; the value is a throwaway, not a password):
 ```bash

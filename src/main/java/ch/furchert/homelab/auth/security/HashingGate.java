@@ -46,7 +46,7 @@ public class HashingGate {
         void close();
     }
 
-    private record Use(Lane lane, @Nullable String key) {
+    private record Use(Lane lane, @Nullable String key, boolean waits) {
     }
 
     private final HashingGateProperties properties;
@@ -66,8 +66,17 @@ public class HashingGate {
 
     /** @param key the user or client whose waiting requests are bounded as well; null for none */
     public Scope use(Lane lane, @Nullable String key) {
+        return open(new Use(lane, key, true));
+    }
+
+    /** For a hash that can be left out: it runs when a permit is free, otherwise it is refused without waiting. */
+    public Scope useIfFree(Lane lane) {
+        return open(new Use(lane, null, false));
+    }
+
+    private Scope open(Use use) {
         Use before = current.get();
-        current.set(new Use(lane, key));
+        current.set(use);
         return () -> {
             if (before == null) {
                 current.remove();
@@ -90,8 +99,11 @@ public class HashingGate {
         Lane effective = use == null ? lane : use.lane();
         Queue queue = queues.get(effective);
         HashingGateProperties.Lane limits = limits(effective);
-        if (!queue.enter(use == null ? null : use.key(), limits)) {
-            queue.rejected.incrementAndGet();
+        boolean waits = use == null || use.waits();
+        if (!queue.enter(use == null ? null : use.key(), waits, limits)) {
+            if (waits) {
+                queue.rejected.incrementAndGet();
+            }
             throw new TooManyRequestsException(limits.getMaxWait());
         }
         try {
@@ -145,13 +157,13 @@ public class HashingGate {
         }
 
         /** @return whether the caller now holds a permit */
-        private boolean enter(@Nullable String key, HashingGateProperties.Lane limits) {
+        private boolean enter(@Nullable String key, boolean waits, HashingGateProperties.Lane limits) {
             try {
                 // The timed form does not overtake waiting requests, unlike tryAcquire().
                 if (permits.tryAcquire(0, TimeUnit.NANOSECONDS)) {
                     return true;
                 }
-                if (TransactionSynchronizationManager.isActualTransactionActive() || !join(key, limits)) {
+                if (!waits || TransactionSynchronizationManager.isActualTransactionActive() || !join(key, limits)) {
                     return false;
                 }
                 try {

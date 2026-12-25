@@ -2,6 +2,7 @@ package ch.furchert.homelab.auth.security;
 
 import ch.furchert.homelab.auth.config.LoginEventProperties;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties;
+import ch.furchert.homelab.auth.security.KnownDevices.KnownDevice;
 import ch.furchert.homelab.auth.security.LoginThrottle.Admission;
 import ch.furchert.homelab.auth.security.LoginThrottle.Outcome;
 import org.junit.jupiter.api.BeforeEach;
@@ -80,11 +81,23 @@ class LoginThrottleTest {
         return new LoginThrottle(properties, knownSecrets, clock);
     }
 
+    private static KnownDevice device(String id) {
+        return new KnownDevice(id, 7, false);
+    }
+
+    private static KnownDevice deviceBeforeChange(String id) {
+        return new KnownDevice(id, 7, true);
+    }
+
     private boolean login(String user, String ip, Outcome outcome) {
-        return login(user, ip, null, outcome);
+        return login(user, ip, (KnownDevice) null, outcome);
     }
 
     private boolean login(String user, String ip, String device, Outcome outcome) {
+        return login(user, ip, device == null ? null : device(device), outcome);
+    }
+
+    private boolean login(String user, String ip, KnownDevice device, Outcome outcome) {
         Admission a = throttle.acquireLogin(user, ip, device);
         if (a.admitted()) {
             throttle.complete(a.ticket(), outcome);
@@ -234,7 +247,7 @@ class LoginThrottleTest {
         assertThat(throttle.acquireLogin("owner", "192.0.2.10", null).admitted()).isFalse();
         assertThat(throttle.acquireLogin("owner", "198.51.100.1", null).admitted()).isFalse();
 
-        Admission known = throttle.acquireLogin("owner", "192.0.2.10", "device-1");
+        Admission known = throttle.acquireLogin("owner", "192.0.2.10", device("device-1"));
         assertThat(known.admitted()).isTrue();
         assertThat(known.known()).isTrue();
         throttle.complete(known.ticket(), Outcome.SUCCESS);
@@ -248,7 +261,7 @@ class LoginThrottleTest {
             assertThat(throttle.acquireLogin("owner", "203.0.113." + i, null).admitted()).isTrue();
         }
         assertThat(throttle.acquireLogin("owner", "198.51.100.1", null).admitted()).isFalse();
-        assertThat(throttle.acquireLogin("owner", "198.51.100.1", "device-1").admitted()).isTrue();
+        assertThat(throttle.acquireLogin("owner", "198.51.100.1", device("device-1")).admitted()).isTrue();
     }
 
     @Test
@@ -257,24 +270,24 @@ class LoginThrottleTest {
         for (int i = 0; i < 10; i++) {
             assertThat(login("owner", "192.0.2.10", "device-1", Outcome.FAILURE)).isTrue();
         }
-        assertThat(throttle.acquireLogin("owner", "192.0.2.10", "device-1").admitted()).isFalse();
-        assertThat(throttle.acquireLogin("owner", "192.0.2.10", "device-2").admitted()).isTrue();   // another device
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", device("device-1")).admitted()).isFalse();
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", device("device-2")).admitted()).isTrue();   // another device
 
         // Without a lock it can still sign in, only without the exemption.
         clock.advance(Duration.ofMinutes(5).plusSeconds(1));
-        Admission plain = throttle.acquireLogin("owner", "198.51.100.1", "device-1");
+        Admission plain = throttle.acquireLogin("owner", "198.51.100.1", device("device-1"));
         assertThat(plain.admitted()).isTrue();
         assertThat(plain.known()).isFalse();
 
         clock.advance(Duration.ofMinutes(10));
-        assertThat(throttle.acquireLogin("owner", "192.0.2.10", "device-1").known()).isTrue();
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", device("device-1")).known()).isTrue();
     }
 
     @Test
     void theAttemptsOfAKnownDeviceInFlightAreBounded() {
         int known = 0;
         for (int i = 0; i < 30; i++) {
-            known += throttle.acquireLogin("owner", "192.0.2.10", "device-1").known() ? 1 : 0;
+            known += throttle.acquireLogin("owner", "192.0.2.10", device("device-1")).known() ? 1 : 0;
         }
         assertThat(known).isEqualTo(10);
     }
@@ -287,6 +300,97 @@ class LoginThrottleTest {
         assertThat(throttle.acquireLogin("owner", "198.51.100.1", null).admitted()).isFalse();
     }
 
+    /** One wrong password from each device; returns how many attempts were exempt. */
+    private int failFromDevicesBeforeChange(int devices) {
+        int known = 0;
+        for (int i = 0; i < devices; i++) {
+            Admission a = throttle.acquireLogin("owner", "192.0.2.10", deviceBeforeChange("before-" + i));
+            known += a.known() ? 1 : 0;
+            throttle.complete(a.ticket(), Outcome.FAILURE);
+        }
+        return known;
+    }
+
+    @Test
+    void devicesFromBeforeAnAccountChangeShareOneLimit(CapturedOutput out) {
+        lockUserAndNetwork("owner", "192.0.2.10");
+        assertThat(failFromDevicesBeforeChange(100)).isEqualTo(30);
+        assertThat(out.getAll())
+                .contains("Login throttle: known devices from before an account change locked for 900 s after 30");
+
+        // A device from after the change and the devices of another user are not affected.
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", device("after")).known()).isTrue();
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", new KnownDevice("x", 8, true)).known()).isTrue();
+        clock.advance(Duration.ofMinutes(15).plusSeconds(1));
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", deviceBeforeChange("before-1")).known()).isTrue();
+    }
+
+    @Test
+    void devicesFromBeforeAnAccountChangeShareTheLimitInParallel() throws Exception {
+        lockUserAndNetwork("owner", "192.0.2.10");
+        CountDownLatch start = new CountDownLatch(1);
+        try (ExecutorService threads = Executors.newFixedThreadPool(32)) {
+            List<Future<Boolean>> attempts = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                String id = "before-" + i;
+                attempts.add(threads.submit(() -> {
+                    start.await();
+                    Admission a = throttle.acquireLogin("owner", "192.0.2.10", deviceBeforeChange(id));
+                    throttle.complete(a.ticket(), Outcome.FAILURE);
+                    return a.known();
+                }));
+            }
+            start.countDown();
+            int known = 0;
+            for (Future<Boolean> attempt : attempts) {
+                known += attempt.get() ? 1 : 0;
+            }
+            assertThat(known).isEqualTo(30);
+        }
+    }
+
+    @Test
+    void attemptsInFlightUseTheSharedLimitOfTheDevicesBeforeAChange() {
+        int known = 0;
+        for (int i = 0; i < 100; i++) {   // never completed
+            known += throttle.acquireLogin("owner", "192.0.2.10", deviceBeforeChange("before-" + i)).known() ? 1 : 0;
+        }
+        assertThat(known).isEqualTo(30);
+    }
+
+    @Test
+    void aDeviceFromBeforeAChangeStillHasItsOwnLimit() {
+        lockUserAndNetwork("owner", "192.0.2.10");
+        for (int i = 0; i < 20; i++) {
+            assertThat(login("owner", "192.0.2.10", deviceBeforeChange("before"), Outcome.FAILURE)).isEqualTo(i < 10);
+        }
+        assertThat(failFromDevicesBeforeChange(100)).isEqualTo(20);
+    }
+
+    @Test
+    void aSuccessDoesNotResetTheSharedLimitOfTheDevicesBeforeAChange() {
+        lockUserAndNetwork("owner", "192.0.2.10");
+        assertThat(failFromDevicesBeforeChange(29)).isEqualTo(29);
+        assertThat(login("owner", "192.0.2.10", deviceBeforeChange("other"), Outcome.SUCCESS)).isTrue();
+        assertThat(failFromDevicesBeforeChange(29)).isEqualTo(1);
+    }
+
+    @Test
+    void withoutTheExemptionADeviceFromBeforeAChangeSignsInLikeAnyOther(CapturedOutput out) {
+        props.setUser(new LoginThrottleProperties.Limits(100, Duration.ofMinutes(15), Duration.ofMinutes(5)));
+        failFromDevicesBeforeChange(30);
+        for (int i = 0; i < 20; i++) {
+            Admission a = throttle.acquireLogin("owner", "198.51.100." + i, deviceBeforeChange("before"));
+            assertThat(a.admitted()).isTrue();
+            assertThat(a.known()).isFalse();
+            throttle.complete(a.ticket(), Outcome.FAILURE);
+        }
+        // Nothing of it is counted on the device, and an attempt that was admitted is not reported as rejected.
+        assertThat(throttle.peek("device", "before")).isNull();
+        throttle.purgeExpired();
+        assertThat(out.getAll()).doesNotContain("Login throttle: rejected");
+    }
+
     @Test
     void aSuccessResetsTheCountOfTheDevice() {
         for (int round = 0; round < 3; round++) {
@@ -295,7 +399,7 @@ class LoginThrottleTest {
             }
             login("owner", "192.0.2.10", "device-1", Outcome.SUCCESS);
         }
-        assertThat(throttle.acquireLogin("owner", "192.0.2.10", "device-1").known()).isTrue();
+        assertThat(throttle.acquireLogin("owner", "192.0.2.10", device("device-1")).known()).isTrue();
     }
 
     @Test
@@ -404,7 +508,7 @@ class LoginThrottleTest {
     void aKnownDevicePassesTheLimitsOfItsIpv6Networks() {
         sprayFrom(256, n -> "2001:db8:1:" + Integer.toHexString(n << 8) + "::1", 5);
         assertThat(throttle.acquireLogin("owner", "2001:db8:1:100::9", null).admitted()).isFalse();
-        assertThat(throttle.acquireLogin("owner", "2001:db8:1:100::9", "device-1").admitted()).isTrue();
+        assertThat(throttle.acquireLogin("owner", "2001:db8:1:100::9", device("device-1")).admitted()).isTrue();
     }
 
     @Test
@@ -796,6 +900,23 @@ class LoginThrottleTest {
     }
 
     @Test
+    void rejectionsWithoutALockOnlyCountWhileThePairIsFull() {
+        String shared = "160.79.104.10";
+        client("claude-mcp-hub", "10.42.0.7", "the-real-secret", Outcome.SUCCESS);
+        List<Admission> inFlight = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            inFlight.add(throttle.acquireClient("claude-mcp-hub", shared, "guess"));
+        }
+        for (int i = 0; i < 1000; i++) {
+            assertThat(throttle.acquireClient("claude-mcp-hub", shared, "guess").admitted()).isFalse();
+        }
+        assertThat(throttle.acquireClient("claude-mcp-hub", shared, "the-real-secret").admitted()).isFalse();
+
+        throttle.complete(inFlight.getFirst().ticket(), Outcome.NONE);
+        assertThat(throttle.acquireClient("claude-mcp-hub", shared, "the-real-secret").admitted()).isTrue();
+    }
+
+    @Test
     void theRejectionsInStrictModeAreCountedAsWell() {
         String shared = "160.79.104.10";
         client("claude-mcp-hub", "10.42.0.7", "the-real-secret", Outcome.SUCCESS);
@@ -815,11 +936,11 @@ class LoginThrottleTest {
         throttle.setClientCapacity(50);
         for (int i = 0; i < 2000; i++) {
             String v6 = "2001:db8:" + Integer.toHexString(i) + "::1";
-            login("name" + i, v6, "device" + i, Outcome.FAILURE);
+            login("name" + i, v6, new KnownDevice("device" + i, i, true), Outcome.FAILURE);
             passwordCheck(i, Outcome.FAILURE);
             client("client" + i, v6, "guess", Outcome.FAILURE);
         }
-        assertThat(throttle.trackedEntries()).isLessThanOrEqualTo(8 * (50 + LoginThrottle.OVERFLOW_SHARDS));
+        assertThat(throttle.trackedEntries()).isLessThanOrEqualTo(9 * (50 + LoginThrottle.OVERFLOW_SHARDS));
     }
 
     @Test

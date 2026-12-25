@@ -156,7 +156,7 @@ public class SecurityConfig {
         next.setDefaultTargetUrl(LOGIN_URL + "?signed-in");
         next.setRequestCache(requestCache);
         return (request, response, user) -> {
-            knownDevices.remember(response, user.getName());
+            knownDevices.remember(response, user);
             next.onAuthenticationSuccess(request, response, user);
         };
     }

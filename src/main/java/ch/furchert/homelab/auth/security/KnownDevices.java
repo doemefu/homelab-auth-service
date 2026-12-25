@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseCookie;
+import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.TransactionException;
 
@@ -22,19 +23,29 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Recognises a browser in which a user has signed in before, by a signed cookie. It only exempts attempts for that
  * user from the login throttle ({@link LoginThrottle#acquireLogin}); it never signs anybody in, so it stays valid after
- * a password reset. A browser remembers one user, the last one who signed in.
+ * a password reset. Cookies from before the last change of the account share a budget, though. A browser remembers one
+ * user, the last one who signed in.
  * <p>
  * Value: {@code 1.<user id>.<issued at, epoch seconds>.<signature>}. It is never logged.
  */
 @Component
 @Slf4j
 public class KnownDevices {
+
+    /**
+     * @param id                  identifies the cookie; as secret as the cookie itself
+     * @param beforeAccountChange the sign-in was before {@code users.sign_in_valid_from}, the last change of the
+     *                            password, username, role or status
+     */
+    public record KnownDevice(String id, long userId, boolean beforeAccountChange) {
+    }
 
     /** The prefix makes browsers accept it only with Secure, Path=/ and without a Domain. */
     static final String COOKIE = "__Host-known-device";
@@ -60,9 +71,9 @@ public class KnownDevices {
 
     /**
      * @param username as submitted, trimmed
-     * @return an identifier of the device if this user has signed in there before, otherwise null
+     * @return the device if this user has signed in there before, otherwise null
      */
-    public @Nullable String recognise(HttpServletRequest request, String username) {
+    public @Nullable KnownDevice recognise(HttpServletRequest request, String username) {
         Cookie[] cookies = request.getCookies();
         if (cookies == null) {
             return null;
@@ -71,18 +82,27 @@ public class KnownDevices {
             if (COOKIE.equals(cookie.getName()) && cookie.getValue() != null) {
                 Matcher value = VALUE.matcher(cookie.getValue());
                 if (value.matches() && isSigned(value.group(1), value.group(4)) && !isExpired(value.group(3))) {
-                    boolean sameUser = idOf(username).map(id -> id.toString().equals(value.group(2))).orElse(false);
-                    return sameUser ? cookie.getValue() : null;
+                    // Whole seconds: a sign-in in the second of the change counts as before it.
+                    Instant issuedAt = Instant.ofEpochSecond(Long.parseLong(value.group(3)));
+                    return find(username, users::findIdAndSignInValidFrom)
+                            .filter(user -> user.id().toString().equals(value.group(2)))
+                            .map(user -> new KnownDevice(cookie.getValue(), user.id(),
+                                    issuedAt.isBefore(user.signInValidFrom())))
+                            .orElse(null);
                 }
             }
         }
         return null;
     }
 
-    /** Call it before the response is committed. A failure costs the exemption, not the login. */
-    public void remember(HttpServletResponse response, String username) {
-        idOf(username).ifPresent(id -> {
-            String signed = "1." + id + "." + clock.instant().getEpochSecond();
+    /**
+     * Call it before the response is committed. A failure costs the exemption, not the login. The cookie has the time of
+     * the password check, so one from before a change of the account never looks newer than the change.
+     */
+    public void remember(HttpServletResponse response, Authentication signIn) {
+        Instant signedInAt = AccountSignIn.passwordConfirmedAt(signIn).orElseGet(clock::instant);
+        find(signIn.getName(), users::findIdByUsername).ifPresent(id -> {
+            String signed = "1." + id + "." + signedInAt.getEpochSecond();
             response.addHeader(HttpHeaders.SET_COOKIE, ResponseCookie.from(COOKIE, signed + "." + signature(signed))
                     .httpOnly(true).secure(true).sameSite("Lax").path("/")
                     .maxAge(properties.getKnownDeviceTtl()).build().toString());
@@ -104,9 +124,9 @@ public class KnownDevices {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(DerivedKeys.hmac(key, signed));
     }
 
-    private Optional<Long> idOf(String username) {
+    private static <T> Optional<T> find(String username, Function<String, Optional<T>> query) {
         try {
-            return users.findIdByUsername(username);
+            return query.apply(username);
         } catch (DataAccessException | TransactionException e) {
             log.warn("Known device not checked: {}", e.getClass().getSimpleName());
             return Optional.empty();
