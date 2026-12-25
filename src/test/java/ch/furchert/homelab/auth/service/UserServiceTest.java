@@ -1,5 +1,7 @@
 package ch.furchert.homelab.auth.service;
 
+import ch.furchert.homelab.auth.config.HashingGateProperties;
+import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.dto.CreateUserRequest;
 import ch.furchert.homelab.auth.dto.ResetPasswordRequest;
 import ch.furchert.homelab.auth.dto.UpdateUserRequest;
@@ -9,8 +11,12 @@ import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.security.ApiCaller;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownClientSecrets;
+import ch.furchert.homelab.auth.security.LoginThrottle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -26,6 +32,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.support.TransactionOperations;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -36,7 +43,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -55,6 +64,10 @@ class UserServiceTest {
     @Mock
     private PasswordPolicy passwordPolicy;
 
+    private final LoginThrottleProperties throttleProperties = new LoginThrottleProperties();
+    private final LoginThrottle loginThrottle =
+            new LoginThrottle(throttleProperties, mock(KnownClientSecrets.class));
+
     private UserService userService;
 
     private User existingUser;
@@ -62,7 +75,8 @@ class UserServiceTest {
     @BeforeEach
     void setUp() {
         userService = new UserService(userRepository, passwordEncoder, jdbcTemplate, reservedClientIds, passwordPolicy,
-                TransactionOperations.withoutTransaction(), new ApiCaller(userRepository));
+                TransactionOperations.withoutTransaction(), new ApiCaller(userRepository),
+                loginThrottle, new HashingGate(new HashingGateProperties()));
         existingUser = new User();
         existingUser.setId(1L);
         existingUser.setUsername("testuser");
@@ -344,6 +358,61 @@ class UserServiceTest {
         assertThatThrownBy(() -> userService.resetPassword(1L, request, "testuser", false))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Current password is incorrect");
+    }
+
+    private void changeOwnPassword(String currentPassword) {
+        userService.resetPassword(1L, new ResetPasswordRequest(currentPassword, "newpassword123"), "testuser", false);
+    }
+
+    private void failToChangeOwnPassword(int times) {
+        for (int i = 0; i < times; i++) {
+            assertThatThrownBy(() -> changeOwnPassword("wrong")).hasMessage("Current password is incorrect");
+        }
+    }
+
+    @Test
+    void resetPassword_asSelf_afterTooManyWrongPasswords_isRefusedBeforeTheCheck() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(passwordEncoder.matches("wrong", "$2a$12$hash")).thenReturn(false);
+        failToChangeOwnPassword(10);
+
+        assertThatThrownBy(() -> changeOwnPassword("oldpassword")).isInstanceOfSatisfying(TooManyRequestsException.class,
+                e -> assertThat(e.getRetryAfter()).isBetween(Duration.ofSeconds(290), Duration.ofMinutes(5)));
+
+        verify(passwordEncoder, times(10)).matches(anyString(), anyString());
+        verify(passwordEncoder, never()).matches("oldpassword", "$2a$12$hash");
+    }
+
+    @Test
+    void resetPassword_asAdmin_isNotLimited() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
+        when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
+        failToChangeOwnPassword(10);
+
+        userService.resetPassword(1L, new ResetPasswordRequest(null, "newpassword123"), "admin", true);
+
+        verify(userRepository).save(existingUser);
+    }
+
+    @Test
+    void resetPassword_asSelf_aCorrectPasswordResetsTheCount() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
+        when(passwordEncoder.matches(anyString(), anyString()))
+                .thenAnswer(call -> "oldpassword".equals(call.getArgument(0)));
+        when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$hash");
+        failToChangeOwnPassword(9);
+        changeOwnPassword("oldpassword");
+        failToChangeOwnPassword(9);
+        changeOwnPassword("oldpassword");
+    }
+
+    @Test
+    void resetPassword_asSelf_isNotLimitedWhenTheThrottleIsOff() {
+        throttleProperties.setEnabled(false);
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        failToChangeOwnPassword(20);
     }
 
     @Test

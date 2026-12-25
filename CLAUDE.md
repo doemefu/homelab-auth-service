@@ -8,7 +8,7 @@ JWT authentication service for the doemefu homelab IoT ecosystem. Issues OAuth2/
 
 **Port:** 8080
 **Package:** `ch.furchert.homelab.auth`
-**Database:** PostgreSQL — `users`, `oauth2_authorization`, `oauth2_authorization_consent`, `oauth2_registered_client`, `login_event_outbox` tables (Flyway migrations in `src/main/resources/db/migration/`)
+**Database:** PostgreSQL — `users`, `oauth2_authorization`, `oauth2_authorization_consent`, `oauth2_registered_client`, `login_event_outbox`, `client_known_secret` tables (Flyway migrations in `src/main/resources/db/migration/`)
 
 ## Architecture Context
 

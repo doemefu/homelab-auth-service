@@ -7,12 +7,14 @@ import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
+import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -25,6 +27,7 @@ import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -147,15 +150,60 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
         }
     }
 
+    private MvcResult attempt(String username, String password, String clientIp, Cookie device) throws Exception {
+        return mockMvc.perform(post("/login").param("username", username).param("password", password)
+                .header(CF, clientIp).cookie(device).with(csrf())).andReturn();
+    }
+
+    private Cookie signInOn(String username, String clientIp) throws Exception {
+        Cookie device = mockMvc.perform(post("/login").param("username", username).param("password", PASSWORD)
+                .header(CF, clientIp).with(csrf())).andReturn().getResponse().getCookie("__Host-known-device");
+        assertThat(device).isNotNull();
+        return device;
+    }
+
     @Test
-    void aKnownNetworkKeepsWorkingWhileTheUsernameIsLocked() throws Exception {
+    void aKnownDeviceKeepsWorkingWhileItsUsernameAndNetworkAreLocked() throws Exception {
+        props.setIp(new LoginThrottleProperties.Limits(3, Duration.ofMinutes(15), Duration.ofMinutes(15)));
         flow.createUser("throttle-u5", PASSWORD, Role.USER);
-        assertThat(attempt("throttle-u5", true, "192.0.2.10")).doesNotContain("error", "throttled");
+        flow.createUser("throttle-u7", PASSWORD, Role.USER);
+        Cookie device = signInOn("throttle-u5", "192.0.2.10");
         for (int i = 1; i <= 3; i++) {
             attempt("throttle-u5", false, "203.0.113." + (60 + i));
+            attempt("throttle-u7", false, "192.0.2.10");
         }
-        assertThat(attempt("throttle-u5", true, "198.51.100.9")).isEqualTo("/login?throttled");
-        assertThat(attempt("throttle-u5", true, "192.0.2.10")).doesNotContain("error", "throttled");
+        // The network of the earlier login makes no difference, whether the user has signed in from there or not.
+        assertThat(attempt("throttle-u5", true, "192.0.2.10")).isEqualTo("/login?throttled");
+        assertThat(attempt("throttle-u7", true, "192.0.2.10")).isEqualTo("/login?throttled");
+        // The device does, from every network, but only for its user.
+        assertThat(attempt("throttle-u5", PASSWORD, "192.0.2.10", device).getResponse().getRedirectedUrl())
+                .isEqualTo("/login?signed-in");
+        assertThat(attempt("throttle-u5", PASSWORD, "198.51.100.9", device).getResponse().getRedirectedUrl())
+                .isEqualTo("/login?signed-in");
+        assertThat(attempt("throttle-u7", PASSWORD, "198.51.100.9", device).getResponse().getRedirectedUrl())
+                .isEqualTo("/login?throttled");
+    }
+
+    @Test
+    void aKnownDeviceStillNeedsThePassword() throws Exception {
+        flow.createUser("throttle-u8", PASSWORD, Role.USER);
+        Cookie device = signInOn("throttle-u8", "192.0.2.11");
+        MvcResult refused = attempt("throttle-u8", "wrong", "192.0.2.11", device);
+        assertThat(refused.getResponse().getRedirectedUrl()).isEqualTo("/login?error");
+        assertThat(refused.getResponse().getCookie("__Host-known-device")).isNull();
+        // The cookie alone signs nobody in.
+        assertThat(mockMvc.perform(get("/swagger-ui.html").cookie(device).accept(MediaType.TEXT_HTML)).andReturn()
+                .getResponse().getRedirectedUrl()).endsWith("/login");
+    }
+
+    @Test
+    void theLoginContinuesWithTheWaitingRequestAndRemembersTheDevice() throws Exception {
+        flow.createUser("throttle-u9", PASSWORD, Role.USER);
+        MvcResult page = mockMvc.perform(get("/swagger-ui.html").accept(MediaType.TEXT_HTML)).andReturn();
+        MvcResult login = mockMvc.perform(post("/login").param("username", "throttle-u9").param("password", PASSWORD)
+                .session((MockHttpSession) page.getRequest().getSession()).with(csrf())).andReturn();
+        assertThat(login.getResponse().getRedirectedUrl()).endsWith("/swagger-ui.html");
+        assertThat(login.getResponse().getCookie("__Host-known-device")).isNotNull();
     }
 
     private MockHttpServletRequestBuilder clientCredentials(String clientId, String secret, String clientIp,

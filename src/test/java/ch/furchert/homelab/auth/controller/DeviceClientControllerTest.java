@@ -7,7 +7,10 @@ import ch.furchert.homelab.auth.dto.DeviceClientResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownDevices;
 import ch.furchert.homelab.auth.security.LoginThrottle;
+import ch.furchert.homelab.auth.security.SignInRequestCache;
 import ch.furchert.homelab.auth.service.DeviceClientService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,7 +33,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(DeviceClientController.class)
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class, SignInRequestCache.class})
 class DeviceClientControllerTest {
 
     @Autowired
@@ -40,6 +43,10 @@ class DeviceClientControllerTest {
     // SecurityConfig's login chain needs the #104 throttle; a mock reports "disabled" (filter passes through).
     @MockitoBean
     LoginThrottle loginThrottle;
+    @MockitoBean
+    HashingGate hashingGate;
+    @MockitoBean
+    KnownDevices knownDevices;
 
     // SecurityConfig's API chain compares user tokens with the account; jwt() bypasses the decoder.
     @MockitoBean

@@ -7,6 +7,7 @@ import ch.furchert.homelab.auth.security.BoundedAuthorizationService;
 import ch.furchert.homelab.auth.security.ClientAuthenticationErrorHandler;
 import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
 import ch.furchert.homelab.auth.security.ClientUserAllowlist;
+import ch.furchert.homelab.auth.security.HashingGate;
 import ch.furchert.homelab.auth.security.IdTokenRejectingValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.OidcUserInfoMapper;
@@ -101,8 +102,10 @@ public class AuthorizationServerConfig {
     @Bean
     @Order(1)
     public SecurityFilterChain authorizationServerSecurityFilterChain(HttpSecurity http, LoginThrottle loginThrottle,
+                                                                      HashingGate hashingGate,
                                                                       RegisteredClientRepository registeredClientRepository,
                                                                       ClientSecretEncoder clientSecretEncoder,
+                                                                      JdbcOperations jdbcOperations,
                                                                       PasskeyRequirement passkeyRequirement) {
         http
                 .securityMatcher("/oauth2/**", "/.well-known/**", "/userinfo", "/connect/**")
@@ -116,10 +119,9 @@ public class AuthorizationServerConfig {
                                             return provider;
                                         }
                                         // Cost-10 client-secret encoder, not the user-password bean (#150):
-                                        // SAS re-encodes a secret whose cost is below the encoder's.
-                                        secret.setPasswordEncoder(clientSecretEncoder.encoder());
-                                        return new ThrottlingClientSecretAuthenticationProvider(
-                                                secret, loginThrottle, registeredClientRepository);
+                                        // a secret whose cost is below the encoder's is re-encoded.
+                                        return new ThrottlingClientSecretAuthenticationProvider(secret, loginThrottle,
+                                                hashingGate, registeredClientRepository, clientSecretEncoder.encoder(), jdbcOperations);
                                     });
                                     // Fail start-up rather than run without the client throttle.
                                     Assert.state(providers.stream().anyMatch(

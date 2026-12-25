@@ -7,8 +7,12 @@ import ch.furchert.homelab.auth.dto.UserPage;
 import ch.furchert.homelab.auth.dto.UserResponse;
 import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownDevices;
 import ch.furchert.homelab.auth.security.LoginThrottle;
+import ch.furchert.homelab.auth.security.SignInRequestCache;
 import ch.furchert.homelab.auth.service.UserService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,20 +25,23 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(UserController.class)
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class, SignInRequestCache.class})
 class UserControllerTest {
 
     @Autowired
@@ -46,6 +53,10 @@ class UserControllerTest {
     // SecurityConfig's login chain needs the #104 throttle; a mock reports "disabled" (filter passes through).
     @MockitoBean
     LoginThrottle loginThrottle;
+    @MockitoBean
+    HashingGate hashingGate;
+    @MockitoBean
+    KnownDevices knownDevices;
 
     // SecurityConfig's API chain compares user tokens with the account; jwt() bypasses the decoder.
     @MockitoBean
@@ -209,5 +220,20 @@ class UserControllerTest {
         mockMvc.perform(delete("/api/v1/users/1")
                         .with(jwt().authorities(new SimpleGrantedAuthority("ROLE_USER"))))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void resetPassword_overTheLimit_returns429WithRetryAfter() throws Exception {
+        doThrow(new TooManyRequestsException(Duration.ofMillis(299_001)))
+                .when(userService).resetPassword(eq(1L), any(), eq("testuser"), eq(false));
+
+        mockMvc.perform(post("/api/v1/users/1/reset-password").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"old\",\"newPassword\":\"new-password-123\"}")
+                        .with(jwt().jwt(token -> token.subject("testuser"))
+                                .authorities(new SimpleGrantedAuthority("ROLE_USER"))))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "300"))
+                .andExpect(jsonPath("$.error").value("too many attempts, try again later"))
+                .andExpect(jsonPath("$.details").doesNotExist());
     }
 }

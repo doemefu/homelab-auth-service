@@ -159,17 +159,15 @@ If this stalls, revert the change (`git revert` the merge commit on `main`). Wit
 ## Health checks & monitoring
 
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget). JVM startup takes 65-95s at the 1 CPU limit on the fastest node (mba1) and can exceed 150s under contention on the 4-core node; the budget keeps roughly 2x margin over the worst observed case.
-- **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
+- **Liveness Probe:** `GET /actuator/health/liveness` (10s period, 3 failures), without the database, because a restart does not repair a database outage
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
 - **Probe timeout:** `timeoutSeconds: 5` for all three
 - **Endpoints:** `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`, `/actuator/info` (unauthenticated)
 - **Resources:** 1 CPU limit / 100m request, 512Mi memory limit / 256Mi request
 
-**Pending: move the liveness probe.** `/actuator/health` includes the database, so a database outage also restarts the
-pod, which does not help. `/actuator/health/liveness` does not. The manifest still uses the old path on purpose: Flux
-applies it before the new image runs, and images without this endpoint answer it with a redirect to `/login`. Once the
-image with the endpoint is live, change `livenessProbe` in `k8s/deployment.yaml` to `/actuator/health/liveness`. A later
-rollback to an older image needs the old path first.
+**Rollback:** images before `main-20261225T172913` answer `/actuator/health/liveness` with a redirect to `/login`, so the
+probe would check nothing useful. Set `livenessProbe` in `k8s/deployment.yaml` back to `/actuator/health` before a
+rollback to one of them.
 
 ### Memory and session limits
 
@@ -197,6 +195,11 @@ the limit, 128 MB. Measured on 2026-12-25 with the packaged jar, JDK 25, 1 CPU a
   share the network with the most sessions, or everyone when the sessions come from many networks with few each.
   If the message keeps coming, look at the request rate of `/login` and `/oauth2/authorize` at the edge.
 - The body limit (64 KB) is fixed in `RequestBodyLimitFilter`; `server.tomcat.max-http-form-post-size` has the same value.
+
+### Migration V16
+
+V16 adds the table `client_known_secret` (runbook "Login throttle"). It is additive: the previous image runs on the new
+schema. It waits at most 5 s for a table lock, like V15.
 
 ### Migration V15
 
@@ -372,7 +375,7 @@ SQL
 # expected: UPDATE 1
 ```
 4. At once: restart the consumer so it reads the new plaintext (Flux apps: `kubectl -n apps delete pod -l app=<name>`).
-   A consumer that kept retrying the old secret may get `429` for up to 5 minutes ("Login throttle").
+   A consumer that kept retrying the old secret may get `429` until 5 minutes after the retries stop ("Login throttle").
 5. Verify with one login or token request of the client (and its logs show no `invalid_client`).
 6. The four shared-variable clients keep a `{noop}` configured value until homelab#154.
 
@@ -694,38 +697,78 @@ service), or remove the client entirely.
 
 ### Login throttle (#104)
 
-`POST /login` and client authentication are throttled in memory (contract: `INTERFACES.md`, Important Notes 5).
+`POST /login`, the current password in a password change and client authentication are throttled in memory, and a
+limited number of hashes run at the same time (contract and all numbers: `INTERFACES.md`, Important Notes 5).
 A lock logs one WARN without username or IP (a client lock names the client id):
 
 ```bash
-kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep "Login throttle:"
+kubectl -n apps logs -l app=auth-service --tail=-1 --request-timeout=10s | grep -E "Login throttle:|Hashing gate"
 # Login throttle: username locked for 300 s after 10 failed attempts
+# Login throttle: client network (/56) locked for 900 s after 40 failed attempts
+# Login throttle: client network (/48) in strict mode for 900 s after 120 failed attempts (one failed attempt per /56)
+# Login throttle: known device locked for 900 s after 10 failed attempts
+# Login throttle: known devices from before an account change locked for 900 s after 30 failed attempts
+# Login throttle: current password locked for 300 s after 10 failed attempts
 # Login throttle: client 'device-service' locked for 300 s after 10 failed attempts
 # Login throttle: client 'device-service' in strict mode for 300 s after 50 failed attempts from all sources (one attempt at a time per source, rejected after one failure)
+# Hashing gate: requests refused since the last report because too many were waiting: LOGIN 12
 ```
 
 - Every minute with rejections: `Login throttle: rejected <n> attempts since the last report (username: <a> locked, <b> in-flight bound, <c> strict mode, <d> overflow bound (<e> attempts on overflow keys); ...)` (counts only).
-- **Unlock early:** restart the pod (see "Restart service"). That clears every counter, the known-good list and the
-  client fingerprints.
-- **Client locked after a secret rotation:** a client that kept retrying with its old secret may get `429` for up to
-  5 minutes; it recovers by itself once it uses the new secret after the lock.
-- **Kill switch:** add `APP_LOGIN_THROTTLE_ENABLED` with value `"false"` to the container `env` in
-  `k8s/deployment.yaml` (pull request, merge, Flux applies it). Thresholds can be changed the same way, for example
-  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES`; durations need a unit (`15m`), and values under 1 s fail start-up.
-- **Owner kept out right after a restart:** a restart (every merge) empties the known-network list, so a targeted
-  attack on the owner's username can block new logins from every network for as long as it runs. Recovery: set
-  the kill switch by pull request (the GitHub web UI needs no auth-service login), or raise
-  `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` (username lock) or `APP_LOGIN_THROTTLE_IP_MAX_FAILURES` (lock of one
-  network) the same way.
-- **Rollback:** `git revert` the merge commit on `main`; CI builds the image and Flux rolls it out.
+- **A user cannot sign in** (`/login?throttled`):
+  - In a browser in which the user has signed in during the last 180 days, the sign-in works in spite of the locks of
+    the username and the network. After 10 wrong passwords there, that browser is treated like any other for up to
+    15 minutes.
+  - After a change of the account (password, username, role or status), the browsers with an earlier sign-in share a
+    limit until the user signs in there again: after 30 wrong passwords in all of them together they are treated like
+    any other browser for 15 minutes, although the user did nothing wrong. This can happen between the password change
+    and the first sign-in with the new password. If the username is locked at the same time, raise
+    `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` ("Switches"); after one sign-in the browser has its own limit again.
+  - In a new browser, or after the cookies were deleted, the user waits for the end of the lock: 5 minutes for the
+    username, 15 minutes for the network. While others keep failing on that username, the lock returns, and the new
+    browser waits as long as that goes on. Use a known browser, or raise `APP_LOGIN_THROTTLE_USER_MAX_FAILURES`
+    (username) or `APP_LOGIN_THROTTLE_IP_MAX_FAILURES` (network) as described under "Switches".
+  - The message without a "Login throttle" WARN, but with a "Hashing gate" WARN for `LOGIN`, means that many sign-ins
+    came at the same time. It ends with them; a known browser has a lane of its own.
+- **A password change answers `429`:** wait 5 minutes, or let an admin reset the password (not limited by this count).
+- **A client gets `429`:**
+  - After a secret rotation: the new secret is not known before its first success, so a client that kept retrying with
+    the old one waits until the lock of 5 minutes has ended. It recovers by itself only when the failures stop: as long
+    as something behind the same address still sends the old secret, the lock returns. Stop that sender, or raise
+    `APP_LOGIN_THROTTLE_CLIENT_MAX_FAILURES` or turn the throttle off ("Switches") until the client has authenticated
+    once with the new secret.
+  - With a secret that has worked in the last 30 days: either more than 1000 requests from its own network were
+    rejected within one lock (it ends after 5 minutes at the latest), or the client sent more than 5 requests at the
+    same time (`KNOWN_CLIENT` in the "Hashing gate" WARN); it should repeat them after `Retry-After`.
+- **Unlock early:** restart the pod (see "Restart service"). That clears every counter. Known devices and known client
+  secrets stay known.
+- **Known devices and known client secrets** depend on `LOGIN_EVENT_HMAC_KEY`:
+  - When the key changes, every browser is new until its next sign-in and every client until its next success.
+    Sign-ins, tokens and stored secrets are not affected.
+  - Without the key (or with one under 32 characters) a random one is used per start: the start-up log says so, and a
+    restart forgets all of them.
+  - Deleting a client, also with SQL, deletes its rows in `client_known_secret`. When the table cannot be read or
+    written, the log has `Known client secrets not loaded` or `not written`, and the service goes on with its memory.
+- **Switches** (container `env` in `k8s/deployment.yaml`; pull request, merge, Flux applies it):
+  - `APP_LOGIN_THROTTLE_ENABLED` `"false"`: no locks. Known devices and clients are not recognised then, so every
+    sign-in uses the lane `login` and every client the lane `unknown-client`.
+  - `APP_HASHING_GATE_ENABLED` `"false"`: no limit on simultaneous hashes. The locks stay.
+  - Single limits the same way, for example `APP_LOGIN_THROTTLE_USER_MAX_FAILURES` or
+    `APP_HASHING_GATE_KNOWN_CLIENT_MAX_WAITING`; durations need a unit (`15m`), and values under 1 s (under 100 ms or over
+    10 s for `max-wait`) fail start-up.
+- **Rollback:** `git revert` the merge commit on `main`, but keep
+  `src/main/resources/db/migration/V16__client_known_secret.sql`; CI builds the image and Flux rolls it out. V16 is
+  additive: the previous image runs on the new schema and ignores the table and the cookie. If the revert is final,
+  remove the table with a new migration (`DROP TABLE client_known_secret`).
+- The setting `app.login-throttle.known-good-ttl` is gone; known networks were kept in memory only, so nothing is left
+  to clean up.
 - **Live check:** the login form needs a session cookie and its CSRF token, and the Cloudflare edge rule allows 5
   requests per 10 s per IP, so space attempts at least 3 s apart. From the home network every failure also counts
-  for the home IP (8 per 15 min, then 15 min lock, and the known-good exemption does not lift an IP lock when the
-  username is locked too), so run such a test at most once per 15 minutes or from another network. From a network
-  that is not known for the username, quick failures lock the IP (8) before the username (10). Failed test logins
-  appear as login events in data-service.
-- The edge rule of spec 080 §4.7 (D32) stays; it bounds bcrypt CPU per source address, which the in-app throttle
-  does not.
+  for the home IP (8 per 15 min, then 15 min lock), so run such a test at most once per 15 minutes or from another
+  network; browsers that are already known still sign in. Quick failures lock the IP (8) before the username (10).
+  Failed test logins appear as login events in data-service.
+- The edge rule of spec 080 §4.7 (D32) stays. The hashing gate bounds the CPU used for hashes, but requests that the
+  edge stops do not take a place in a lane.
 
 ### Remove or rename the claude-club-mcp client
 
@@ -817,8 +860,10 @@ Common: Insufficient CPU/memory, nodeSelector mismatch, image not available for 
   user's next successful login (only while the stored hash is still the one that was checked). Client secrets
   stored as `{noop}` are re-encoded at cost 10 at the client's next authentication; cost-10 secrets stay as they
   are. The encoders know only `{bcrypt}`, `{noop}` and unprefixed bcrypt hashes; any other stored format no longer
-  verifies. Until every user has logged in once, a login for an unknown username (checked against a dummy hash at the
-  configured user cost) takes longer than one for a user whose hash is still at cost 10; the difference disappears as users log in.
+  verifies. Every password check does the work of one hash at the configured cost, whatever the cost of the stored
+  hash, also for unknown and inactive users. Only a hash with a higher cost than configured takes longer, so after
+  lowering `APP_PASSWORD_BCRYPT_STRENGTH` the difference stays until these passwords are changed. When the hashing gate
+  is busy, the re-encoding waits for a later login, that of a client secret for a later authentication.
 - **Measure before deploying** (owner, once): bcrypt time on raspi4, the slowest node auth-service can run on. On
   raspi4 (`apache2-utils`; the value is a throwaway, not a password):
 ```bash
@@ -867,6 +912,7 @@ SQL
 | `APP_SESSION_ANONYMOUS_TIMEOUT` | Config | No | Idle time of a session before the sign-in (default `15m`) |
 | `APP_JWT_KEY_ID` | Config | No | JWK `kid` of the signing key (default `auth-service-v1`); bump on every key rotation, never blank |
 | `APP_LOGIN_THROTTLE_ENABLED` | Config | No | `false` disables the failed-attempt throttle (#104); default `true` |
+| `APP_HASHING_GATE_ENABLED` | Config | No | `false` removes the limit on simultaneous password and client-secret hashes (runbook "Login throttle"); default `true` |
 
 ---
 

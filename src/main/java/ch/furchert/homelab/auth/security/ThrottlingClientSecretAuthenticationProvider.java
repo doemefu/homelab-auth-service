@@ -1,10 +1,14 @@
 package ch.furchert.homelab.auth.security;
 
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2Error;
@@ -24,7 +28,8 @@ import java.time.Duration;
  * {@link ClientSecretAuthenticationProvider}, so it covers every endpoint that authenticates clients
  * with {@code client_secret_basic}/{@code client_secret_post} and keys on exactly the client id that
  * SAS authenticates. Only {@code invalid_client} failures of a registered client with the presented method
- * allowed count (a wrong secret); unknown ids and method mismatches cost no bcrypt check and never count. A throttled attempt fails before the secret is checked, with
+ * allowed count (a wrong secret); unknown ids and method mismatches cost no bcrypt check and never count. A throttled
+ * attempt, or one that got no permit in time from the {@link HashingGate}, fails before the secret is checked, with
  * {@link ThrottledException} (rendered as 429 by {@link ClientAuthenticationErrorHandler}).
  * <p>
  * Never a Spring bean: an AuthenticationProvider bean would join the global authentication manager.
@@ -38,7 +43,7 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
 
         ThrottledException(Duration retryAfter) {
             super(new OAuth2Error("temporarily_unavailable",
-                    "Too many failed client authentication attempts; retry later.", null));
+                    "Too many client authentication attempts; retry later.", null));
             this.retryAfter = retryAfter;
         }
 
@@ -49,19 +54,43 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
 
     private final ClientSecretAuthenticationProvider delegate;
     private final LoginThrottle throttle;
+    private final HashingGate hashingGate;
     private final RegisteredClientRepository registeredClients;
+    private final PasswordEncoder encoder;
+    private final JdbcOperations jdbc;
 
+    /** @param encoder for the client secrets; it is set on the delegate as well */
     public ThrottlingClientSecretAuthenticationProvider(ClientSecretAuthenticationProvider delegate,
-                                                         LoginThrottle throttle,
-                                                         RegisteredClientRepository registeredClients) {
+                                                         LoginThrottle throttle, HashingGate hashingGate,
+                                                         RegisteredClientRepository registeredClients,
+                                                         PasswordEncoder encoder, JdbcOperations jdbc) {
         this.delegate = delegate;
         this.throttle = throttle;
+        this.hashingGate = hashingGate;
         this.registeredClients = registeredClients;
+        this.encoder = encoder;
+        this.jdbc = jdbc;
+        delegate.setPasswordEncoder(withoutUpgrade(encoder));
+    }
+
+    /** SAS would refuse a correct secret when there is no permit for its second hash; see {@link #reEncode}. */
+    private static PasswordEncoder withoutUpgrade(PasswordEncoder encoder) {
+        return new PasswordEncoder() {
+            @Override
+            public @Nullable String encode(@Nullable CharSequence secret) {
+                return encoder.encode(secret);
+            }
+
+            @Override
+            public boolean matches(@Nullable CharSequence secret, @Nullable String stored) {
+                return encoder.matches(secret, stored);
+            }
+        };
     }
 
     @Override
     public Authentication authenticate(Authentication authentication) {
-        if (!throttle.isEnabled() || !(authentication instanceof OAuth2ClientAuthenticationToken token)
+        if (!(authentication instanceof OAuth2ClientAuthenticationToken token)
                 || !usesSecret(token)) {
             return delegate.authenticate(authentication);
         }
@@ -72,17 +101,41 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
             throw new ThrottledException(admission.retryAfter());
         }
         LoginThrottle.Outcome outcome = LoginThrottle.Outcome.NONE;
-        try {
+        HashingGate.Lane lane = admission.known() ? HashingGate.Lane.KNOWN_CLIENT : HashingGate.Lane.UNKNOWN_CLIENT;
+        try (HashingGate.Scope _ = hashingGate.use(lane, admission.known() ? clientId : null)) {
             Authentication result = delegate.authenticate(authentication);
             outcome = result != null ? LoginThrottle.Outcome.SUCCESS : LoginThrottle.Outcome.NONE;
+            if (result instanceof OAuth2ClientAuthenticationToken authenticated) {
+                reEncode(authenticated.getRegisteredClient(), secret, lane);
+            }
             return result;
         } catch (OAuth2AuthenticationException e) {
             if (OAuth2ErrorCodes.INVALID_CLIENT.equals(e.getError().getErrorCode()) && secretWasChecked(token)) {
                 outcome = LoginThrottle.Outcome.FAILURE;
             }
             throw e;
+        } catch (TooManyRequestsException e) {
+            throw new ThrottledException(e.getRetryAfter());   // nothing was checked, so nothing is counted
         } finally {
             throttle.complete(admission.ticket(), outcome);
+        }
+    }
+
+    /**
+     * Stores an outdated secret ({noop}, lower cost) at the current cost, but only while a permit is free and the stored
+     * value is still the checked one. The secret was correct, so a failure here only leaves the old value.
+     */
+    private void reEncode(@Nullable RegisteredClient client, @Nullable String secret, HashingGate.Lane lane) {
+        if (client == null || secret == null || !encoder.upgradeEncoding(client.getClientSecret())) {
+            return;
+        }
+        try (HashingGate.Scope _ = hashingGate.useIfFree(lane)) {
+            jdbc.update("UPDATE oauth2_registered_client SET client_secret = ? WHERE id = ? AND client_secret = ?",
+                    encoder.encode(secret), client.getId(), client.getClientSecret());
+        } catch (TooManyRequestsException e) {
+            log.debug("Client secret not re-encoded: no permit is free");   // at one of the next authentications
+        } catch (DataAccessException | IllegalArgumentException e) {
+            log.warn("Client secret not re-encoded: {}", e.getClass().getSimpleName());
         }
     }
 

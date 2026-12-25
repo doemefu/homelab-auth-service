@@ -161,17 +161,38 @@ app:
     hmac-key: "${LOGIN_EVENT_HMAC_KEY:}"
 
   # Failed-attempt throttle (#104, INTERFACES.md): temporary in-memory locks on POST /login (per username
-  # and per client IP) and on client authentication (per client IP + client_id). Only failures count; a
-  # lock never touches users.status. Kill switch: APP_LOGIN_THROTTLE_ENABLED=false.
+  # and per client network), on the current password in a password change (per user) and on client authentication
+  # (per client IP + client_id). Only failures count; a lock never touches users.status. Known devices and known
+  # client secrets pass (see LoginThrottle). Kill switch: APP_LOGIN_THROTTLE_ENABLED=false.
   login-throttle:
     enabled: true
     user: { max-failures: 10, window: 15m, lock-duration: 5m }
     ip: { max-failures: 8, window: 15m, lock-duration: 15m }
+    # IPv6 /56 and /48. Over the /48 limit each /56 in it gets 1 failure.
+    prefix56: { max-failures: 40, window: 15m, lock-duration: 15m }
+    prefix48: { max-failures: 120, window: 15m, lock-duration: 15m }
+    # A known device passes the keys above within this limit; over it, it is treated like any other browser.
+    device: { max-failures: 10, window: 15m, lock-duration: 15m }
+    # The devices of one user from before the last change of the account share this limit as well.
+    devices-before-change: { max-failures: 30, window: 15m, lock-duration: 15m }
+    password-change: { max-failures: 10, window: 15m, lock-duration: 5m }
     client: { max-failures: 10, window: 5m, lock-duration: 5m }
     # All sources of one client_id (the IP header can be forged in-cluster): strict mode, 1 failure per source.
     client-id: { max-failures: 50, window: 5m, lock-duration: 5m }
-    known-good-ttl: 30d
+    # Rejections of one client IP + client_id after which also a known secret is rejected until the lock ends.
+    max-rejections-per-lock: 1000
+    known-device-ttl: 180d
+    known-secret-ttl: 30d
     max-entries: 30000
+  # Simultaneous password and client-secret hashes (HashingGate). Beyond permits, requests wait up to max-wait, at
+  # most max-waiting of them (per user or client: max-waiting-per-key); the others get "try again later".
+  # Kill switch: APP_HASHING_GATE_ENABLED=false.
+  hashing-gate:
+    enabled: true
+    login: { permits: 2, max-waiting: 16, max-waiting-per-key: 16, max-wait: 2s }
+    reserved: { permits: 1, max-waiting: 16, max-waiting-per-key: 2, max-wait: 3s }
+    unknown-client: { permits: 1, max-waiting: 16, max-waiting-per-key: 16, max-wait: 2s }
+    known-client: { permits: 1, max-waiting: 16, max-waiting-per-key: 4, max-wait: 3s }
   # bcrypt cost for user passwords (#150); client secrets stay at cost 10. A stored user hash with a lower
   # cost is re-encoded at the user's next successful login. Measure on the slowest node before raising it
   # (DEPLOYMENT.md "Password policy and hashing cost (#150)").

@@ -19,6 +19,12 @@ public interface UserRepository extends JpaRepository<User, Long> {
     @Query("SELECT u.id FROM User u WHERE u.username = :username")
     Optional<Long> findIdByUsername(@Param("username") String username);
 
+    record IdAndSignInValidFrom(Long id, Instant signInValidFrom) {
+    }
+
+    @Query("SELECT u.id, u.signInValidFrom FROM User u WHERE u.username = :username")
+    Optional<IdAndSignInValidFrom> findIdAndSignInValidFrom(@Param("username") String username);
+
     /**
      * The current row, locked until the surrounding transaction ends. Every change of a user starts with it, so two
      * changes never overwrite each other. Call it before the row is read in any other way in that transaction.

@@ -55,6 +55,7 @@ import static org.springframework.security.web.context.HttpSessionSecurityContex
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {"app.session.max-anonymous=" + RequestLimitsIntegrationTest.MAX_ANONYMOUS,
+        "app.hashing-gate.login.max-wait=10s",   // many sign-ins at once, also on a slow CI runner
         "app.passkey.enabled=true", "app.passkey.rp-id=auth.test.local",
         "app.passkey.allowed-origins=https://auth.test.local"})
 @DirtiesContext

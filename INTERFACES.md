@@ -430,7 +430,7 @@ capture up to 72 h of outbox rows.
 | Env | Kubernetes Secret key (`homelab-auth-secrets`) | SOPS variable (owner) |
 |---|---|---|
 | `DATA_SERVICE_CLIENT_SECRET` | `data-service-client-secret`, value `{noop}<plaintext>` (deprecated, logged as a WARN; target `{bcrypt}` via homelab#154) | `auth_service_data_service_client_secret` (data-service uses the plain value) |
-| `LOGIN_EVENT_HMAC_KEY` | `login-event-hmac-key`, at least 32 characters, e.g. `openssl rand -hex 32` | `auth_service_login_event_hmac_key` |
+| `LOGIN_EVENT_HMAC_KEY` | `login-event-hmac-key`, at least 32 characters, e.g. `openssl rand -hex 32`; the keys for known devices and known client secrets are derived from it (Important Notes 5) | `auth_service_login_event_hmac_key` |
 
 Both env vars are **optional**, and `k8s/deployment.yaml` wires them with
 `optional: true`. auth-service is Flux-auto-deployed on merge and is the sole IdP, so a
@@ -664,7 +664,7 @@ The REST API uses **Bearer token authentication** with JWT tokens obtained via O
 | Endpoint | Required Role | Notes |
 |----------|---------------|-------|
 | `GET /users/{id}` | Any authenticated | Own profile only; another user's id answers `404` exactly like an absent id |
-| `POST /users/{id}/reset-password` | Any authenticated | Own account (current password required) or `ADMIN`; another user's id answers `404` like an absent id |
+| `POST /users/{id}/reset-password` | Any authenticated | Own account (current password required) or `ADMIN`; another user's id answers `404` like an absent id. `429` with `Retry-After` after too many wrong current passwords (Important Notes 5) |
 | All other `/users` endpoints | `ADMIN` | Full CRUD access, incl. the paginated list `GET /users` |
 | All `/clients` endpoints | `ADMIN` **or** `clients:admin` scope | IoT device client lifecycle — see §8 |
 | `GET /login-events` | `login-events:read` scope only (ADMIN gets 403) | Login-event outbox for data-service — see §2 "data-service" |
@@ -716,7 +716,8 @@ IoT device (§8). It may check `sub` in addition, to tell services apart, but ne
 and `"limit must be between 1 and 1000"` / `{"limit": "must be between 1 and 1000"}`; `404` `"unknown user"` and `"unknown client"`; `409` `"client already exists"`
 / `{"clientId": "already exists"}`, `"client id not available"` / `{"clientId": "not available"}`,
 `"username not available"` / `{"username": "not available"}`, and `"account was changed, try again"` for a change of the
-own password while the same account is being changed. Any other
+own password while the same account is being changed; `429` `"too many attempts, try again later"` with a
+`Retry-After` header (seconds) for a request that sets a password or creates a client (Important Notes 5). Any other
 `400` from a rejected argument answers `"invalid request"`. Request-validation errors keep
 `"Validation failed"` with the field messages under `details`.
 
@@ -741,7 +742,7 @@ returns the JSON.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /actuator/health` | Kubernetes probes — returns `{"status":"UP"}`; `503` without the database |
+| `GET /actuator/health` | startup and readiness probes — returns `{"status":"UP"}`; `503` without the database |
 | `GET /actuator/health/liveness` | State of the process only, independent of the database |
 | `GET /actuator/health/readiness` | Ready for requests, including the database |
 | `GET /actuator/info` | Service metadata — name, version, etc. |
@@ -752,7 +753,7 @@ These endpoints are **unauthenticated** and accessible without tokens.
 
 The deployment uses:
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget)
-- **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
+- **Liveness Probe:** `GET /actuator/health/liveness` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
 
 Each probe waits up to 5 s for the answer.
@@ -982,14 +983,27 @@ signature via `/oauth2/jwks` like any other token.
 
 4. **Key Rotation:** When RSA keys are rotated, all existing tokens become invalid immediately. Downstream services must fetch the new JWKS.
 
-5. **Failed-attempt throttle (#104):** in-memory, temporary locks; only failures count; `users.status` is never changed and no authorization is revoked. Defaults (`app.login-throttle.*`):
-   - `POST /login`: per submitted username (lower-cased, trimmed; existing or not) 10 failures in 15 min lock it for 5 min, and per client IP (IPv6 aggregated to its /64) 8 failures in 15 min lock it for 15 min. A throttled attempt is redirected to `/login?throttled` before any credential check ("Too many failed sign-in attempts"), the same for existing and unknown usernames. A (username, network) pair with a successful login in the last 30 days is exempt from the username lock, and from the IP lock unless the username is locked too. Wrong credentials and disabled/locked accounts count; infrastructure errors do not.
-   - Client authentication (`client_secret_basic`/`client_secret_post` at the token, introspection and revocation endpoints): per (client IP, client_id) 10 wrong secrets (`invalid_client` for a registered client that allows the presented method) in 5 min lock that pair for 5 min. A throttled request gets `429`, `Retry-After: <seconds>`, `Cache-Control: no-store` and `{"error":"temporarily_unavailable","error_description":"..."}` (not an RFC 6749 error code; how each client library reacts to it is unverified). A secret that already authenticated the client since the last restart passes the lock, so once a client has authenticated after a restart, other callers cannot lock it out (before that, failures from its own source IP can). Until then at most 10 attempts per (IP, client_id) run at once. Unknown client ids are never tracked. Other client-authentication errors keep Spring Authorization Server's default (401 `invalid_client`, else 400).
-   - Per client_id over all sources: 50 such failures in 5 min put the client into strict mode for 5 min: each tracked source gets one attempt at a time, and a source that already has a failure is rejected (`429`) until its window ends, without a lock (overflow keys keep their own bound). A known secret is always admitted, but a shared source (NAT, the claude.ai egress) that carries someone else's failure is rejected for the rest of that window if the client has not authenticated since the last restart. It cuts guesses per real network about tenfold; it does not limit a caller that sets the IP header itself (see "Client IP" below). Successes do not reset this count.
+5. **Failed-attempt throttle (#104) and hashing gate:** in-memory, temporary locks; only failures count; `users.status` is never changed and no authorization is revoked. Defaults (`app.login-throttle.*`, `app.hashing-gate.*`):
+   - `POST /login`: per submitted username (lower-cased, trimmed; existing or not) 10 failures in 15 min lock it for 5 min, and per client IP (IPv6 aggregated to its /64) 8 failures in 15 min lock it for 15 min. IPv6 has two wider limits: 40 failures in 15 min lock a /56 for 15 min, and after 120 failures in 15 min from a /48 each /56 in it is allowed one failure per window for the next 15 min. A throttled attempt is redirected to `/login?throttled` before any credential check ("Too many sign-in attempts"), the same for existing and unknown usernames. Wrong credentials and disabled/locked accounts count; infrastructure errors do not.
+   - **Known devices (#196):** a successful form login sets the cookie `__Host-known-device` (`HttpOnly; Secure; SameSite=Lax; Path=/`, 180 days). Login attempts from that browser for that user pass all limits above, from every network. They have a limit of their own, 10 failures in 15 min; over it the browser is treated like any other until 15 min have passed. The cookie signs nobody in and replaces no password. It survives a logout and a password change; deleting it in the browser makes that browser new again. The browsers of one user from before the last change of the account (password, username, role or status) share a second limit: after 30 failures in 15 min together, all of them are treated like any other browser for 15 min, and a success does not reset the count. Browsers with a sign-in after the change are not part of it. A browser remembers the user who signed in last. The network of an earlier login makes no difference any more.
+   - Password change with the current password (`POST /api/v1/users/{id}/reset-password`, #197): per user id 10 wrong current passwords in 15 min lock it for 5 min: `429` with `Retry-After`, before the password is checked. Independent of the form login; a correct password resets the count; an admin's reset is not limited.
+   - Client authentication (`client_secret_basic`/`client_secret_post` at the token, introspection and revocation endpoints): per (client IP, client_id) 10 wrong secrets (`invalid_client` for a registered client that allows the presented method) in 5 min lock that pair for 5 min. A throttled request gets `429`, `Retry-After: <seconds>`, `Cache-Control: no-store` and `{"error":"temporarily_unavailable","error_description":"..."}` (not an RFC 6749 error code; how each client library reacts to it is unverified). Unknown client ids are never tracked. Other client-authentication errors keep Spring Authorization Server's default (401 `invalid_client`, else 400).
+   - Per client_id over all sources: 50 such failures in 5 min put the client into strict mode for 5 min: each tracked source gets one attempt at a time, and a source that already has a failure is rejected (`429`) until its window ends, without a lock (overflow keys keep their own bound). It cuts guesses per real network about tenfold; it does not limit a caller that sets the IP header itself (see "Client IP" below). Successes do not reset this count.
+   - **Known client secrets:** a secret that has authenticated the client in the last 30 days passes the lock and strict mode from every network, also after a restart, so other callers cannot lock the client out. One exception: after 1000 rejected requests of one (client IP, client_id) within one lock or window, a known secret is rejected as well while that pair is locked, in strict mode after a failure, or has as many attempts in flight as its limit. The service keeps keyed fingerprints of at most 16 secrets per client (table `client_known_secret`), never a secret.
    - **Client IP** (throttle and login events): `CF-Connecting-IP` (set by Cloudflare for tunnel traffic), else the remote address, which Tomcat's RemoteIpValve may take from `X-Forwarded-For`. The service does not check who set these headers. They are trusted only from the callers that the NetworkPolicy `apps/auth-service` admits to :8080 (live since 2026-12-22, homelab#444, #133): cloudflared, furchert-ch, device-service, data-service, mcp-hub and club-mcp. Such a caller could set the headers itself, and then the per-IP keys do not limit it; this is accepted (#133). The username key does not depend on the IP. `server.tomcat.remoteip.internal-proxies` stays at its default. A new in-cluster caller needs an entry in the policy (limits and checks: infrastructure `DEPLOYMENT.md` "auth-service NetworkPolicy").
-   - A success resets the count but never lifts an active lock. For tracked keys, failures plus attempts in flight never exceed the threshold (a known network is still bounded by attempts in flight). When a table is full of active entries (not reachable by guessing on this hardware), a new key is counted on one of 256 overflow keys chosen by its secret-salted hash. An overflow key never locks: it allows the kind's threshold of failures per 60 s window and as many attempts in flight, then rejects fast (`429` or `/login?throttled`, Retry-After at most 60 s); a success never resets it. A flood on one overflow key cannot reject a new key on another. Nothing sleeps on a request thread. Every minute the service logs how many attempts were rejected (counts only).
-   - Counters live in memory: a pod restart clears every lock, the known-good list and the client fingerprints. Rejected attempts publish no authentication event, so they produce no login event for data-service.
-   - The Cloudflare edge rate-limit rule (spec 080 §4.7, D32) stays in place: the in-app throttle bounds guessing, not total bcrypt CPU under IP rotation.
+   - A success resets the count but never lifts an active lock. For attempts without an exemption, failures plus attempts in flight never exceed the threshold of a tracked key. When a table is full of active entries (not reachable by guessing on this hardware), a new key is counted on one of 256 overflow keys chosen by its secret-salted hash. An overflow key never locks: it allows the kind's threshold of failures per 60 s window and as many attempts in flight, then rejects fast (`429` or `/login?throttled`, Retry-After at most 60 s); a success never resets it. A flood on one overflow key cannot reject a new key on another. Every minute the service logs how many attempts were rejected (counts only).
+   - **Hashing gate:** a limited number of password and client-secret hashes run at the same time, in separate lanes, so callers of one lane never wait for those of another:
+
+     | Lane | Used by | At the same time | Longest wait | Waiting |
+     |------|---------|------------------|--------------|---------|
+     | `login` | form login | 2 | 2 s | 16 |
+     | `reserved` | form login from a known device, passwords and new device clients on the admin API | 1 | 3 s | 16, 2 per user; browsers from before an account change have 2 places of their own |
+     | `unknown-client` | client secrets that are not known | 1 | 2 s | 16 |
+     | `known-client` | known client secrets | 1 | 3 s | 16, 4 per client |
+
+     A request that would have to wait longer, or finds too many waiting, is answered without a check and without being counted: `/login?throttled`, or `429` with `Retry-After` for clients and the admin API. Clients should repeat such a request after that time.
+   - Counters live in memory: a pod restart clears every lock. Known devices and known client secrets survive it as long as `LOGIN_EVENT_HMAC_KEY` is set and unchanged. Rejected attempts publish no authentication event, so they produce no login event for data-service.
+   - The Cloudflare edge rate-limit rule (spec 080 §4.7, D32) stays in place. The gate bounds the CPU used for hashes; the edge rule keeps requests away before they take a place in a lane.
 
 6. **Device Token Revocation:** Deleting a device client stops *new* tokens from being issued; JWTs already held by a device stay valid until their `exp` (1-hour TTL by default) at any resource server that accepts them. Mosquitto does not check device tokens yet (infrastructure `docs/053-mqtt-device-authentication.md` is a draft). Cutting off issued tokens requires a signing-key rotation, which affects every client. Runbook: `DEPLOYMENT.md` "Revoke a device client".
 
