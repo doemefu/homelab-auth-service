@@ -28,7 +28,7 @@ spec:
       containers:
         - name: auth-service
           # Image tag is managed by Flux CD image automation.
-          image: ghcr.io/doemefu/homelab-auth-service:main-20261225T175258 # {"$imagepolicy": "flux-system:auth-service"}
+          image: ghcr.io/doemefu/homelab-auth-service:main-20261225T180950 # {"$imagepolicy": "flux-system:auth-service"}
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
@@ -149,7 +149,7 @@ spec:
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
-              path: /actuator/health/liveness   # without the database: a restart does not repair it
+              path: /actuator/health/liveness # without the database: a restart does not repair it
               port: 8080
             periodSeconds: 10
             timeoutSeconds: 5
