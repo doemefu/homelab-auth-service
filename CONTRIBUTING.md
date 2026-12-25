@@ -99,12 +99,12 @@ cd homelab-auth-service
 
 ```bash
 mkdir -p src/main/resources/keys
-openssl genrsa -out src/main/resources/keys/private.pem 2048
-openssl rsa -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/main/resources/keys/private.pem
+openssl pkey -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
 
 mkdir -p src/test/resources/keys
-openssl genrsa -out src/test/resources/keys/private.pem 2048
-openssl rsa -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/test/resources/keys/private.pem
+openssl pkey -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
 ```
 
 **IMPORTANT:** Do not commit runtime keys from `src/main/resources/keys/`; that directory is ignored by `.gitignore`. Test RSA keys under `src/test/resources/keys/*.pem` are tracked for tests, so only change them intentionally if the test fixtures need to be updated.

@@ -1,7 +1,6 @@
 package ch.furchert.homelab.auth.service;
 
 import ch.furchert.homelab.auth.security.ClientIpResolver;
-import ch.furchert.homelab.auth.security.UsernameHmac;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,7 +25,8 @@ import java.util.UUID;
  * Only {@link UsernamePasswordAuthenticationToken}s are recorded — JWT-bearer and OAuth2 client
  * authentications publish events too and are ignored. Request data (IP, user agent) is read
  * synchronously on the request thread, then the immutable {@link LoginEvent} goes to
- * {@link LoginEventRecorder}. Outcome mapping: success → {@code success};
+ * {@link LoginEventRecorder}, which hashes the submitted name on its own thread.
+ * Outcome mapping: success → {@code success};
  * {@link DisabledException} (users.status != ACTIVE, thrown before the password check) →
  * {@code locked}; any other failure → {@code failure}. A login never fails because of this class.
  */
@@ -37,8 +37,10 @@ public class LoginEventListener {
 
     static final int MAX_USER_AGENT_LENGTH = 512;
 
+    /** users.username holds 50 characters, at most two UTF-16 units each; a longer name is not queued. */
+    static final int MAX_USERNAME_LENGTH = 100;
+
     private final LoginEventFeature feature;
-    private final UsernameHmac usernameHmac;
     private final LoginEventRecorder recorder;
 
     @EventListener
@@ -72,7 +74,7 @@ public class LoginEventListener {
                     outcome,
                     ip.ip(),
                     ip.source(),
-                    usernameHmac.hash(username),
+                    trimToAccountLength(username),
                     LoginEvent.SUCCESS.equals(outcome) ? username : null,
                     userAgent));
         } catch (RuntimeException e) {
@@ -83,6 +85,14 @@ public class LoginEventListener {
     private static HttpServletRequest currentRequest() {
         RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
         return attributes instanceof ServletRequestAttributes servlet ? servlet.getRequest() : null;
+    }
+
+    private static String trimToAccountLength(String username) {
+        if (username == null) {
+            return null;
+        }
+        String trimmed = username.trim();
+        return trimmed.length() <= MAX_USERNAME_LENGTH ? trimmed : null;
     }
 
     private static String truncate(String value) {

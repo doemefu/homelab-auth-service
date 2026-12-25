@@ -44,6 +44,14 @@ class UsernameHmacTest {
     }
 
     @Test
+    void randomHasTheSameFormatAndNeverRepeats() {
+        UsernameHmac hmac = withKey("0123456789abcdef0123456789abcdef");
+        String first = hmac.random();
+        assertThat(first).matches("[0-9a-f]{64}");
+        assertThat(hmac.random()).isNotEqualTo(first);
+    }
+
+    @Test
     void missingKeyFailsFast() {
         assertThatThrownBy(() -> withKey("").hash("alice")).isInstanceOf(IllegalStateException.class);
     }

@@ -22,7 +22,7 @@ Comprehensive deployment and operational guidance for auth-service.
 |--------|------|---------|
 | `homelab-db-credentials` | `username`, `password` | Database |
 | `homelab-auth-rsa-keys` | `private.pem`, `public.pem` | JWT signing keys |
-| `homelab-auth-secrets` | Client secrets for device-service, LiteLLM; optional `claude-mcp-hub-client-secret`, `claude-mcp-hub-allowed-users`, `claude-club-mcp-client-secret`, `claude-club-mcp-allowed-users` | OIDC client auth |
+| `homelab-auth-secrets` | Client secrets for device-service, LiteLLM, furchert-ch; optional `claude-mcp-hub-client-secret`, `claude-mcp-hub-allowed-users`, `claude-club-mcp-client-secret`, `claude-club-mcp-allowed-users` | OIDC client auth |
 
 ### Cloudflare Tunnel
 
@@ -67,20 +67,36 @@ kubectl rollout status deployment/auth-service -n apps
 
 ### First-time
 
-1. **Create secrets:**
+1. **Create secrets.** In production, infrastructure playbook 59 creates all three Secrets from the owner's encrypted
+   variables: run it and skip the commands below. For a cluster without that playbook, run the blocks one at a time.
+   They read the values from a prompt or from files, so no value lands in the shell history or the process list.
 ```bash
-kubectl create secret generic homelab-db-credentials -n apps --from-literal=username=<user> --from-literal=password=<pass>
-openssl genrsa -out private.pem 2048
-openssl rsa -in private.pem -pubout -out public.pem
+(
+  printf 'Database username: '; IFS= read -r DB_USER
+  printf 'Database password: '; IFS= read -rs DB_PASS; echo
+  printf 'username=%s\npassword=%s\n' "$DB_USER" "$DB_PASS" |
+    kubectl create secret generic homelab-db-credentials -n apps --from-env-file=/dev/stdin
+)
+```
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out private.pem
+openssl pkey -in private.pem -pubout -out public.pem
 kubectl create secret generic homelab-auth-rsa-keys -n apps --from-file=private.pem --from-file=public.pem
-kubectl create secret generic homelab-auth-secrets -n apps \
-  --from-literal=device-service-client-secret='{bcrypt}<hash>' \
-  --from-literal=litellm-client-secret-authservice='{bcrypt}<hash>'
 rm private.pem public.pem
+```
+```bash
+(
+  printf 'device-service client secret, {bcrypt} value: '; IFS= read -rs DEVICE_SERVICE; echo
+  printf 'LiteLLM client secret, {bcrypt} value: '; IFS= read -rs LITELLM; echo
+  printf 'furchert-ch client secret, {bcrypt} value: '; IFS= read -rs FURCHERT_CH; echo
+  printf '%s=%s\n' device-service-client-secret "$DEVICE_SERVICE" litellm-client-secret-authservice "$LITELLM" \
+    furchert-ch-client-secret "$FURCHERT_CH" |
+    kubectl create secret generic homelab-auth-secrets -n apps --from-env-file=/dev/stdin
+)
 ```
 
    Each client secret value is `{bcrypt}` plus a cost-10 bcrypt hash of the plaintext the client uses (see "Add new
-   OIDC client"). Single quotes keep the shell from expanding the `$` signs in the hash. Values with another encoding
+   OIDC client"); paste it at the prompt without quotes. Values with another encoding
    (for example the plaintext `{noop}`) still work but are logged as a WARN at every start (#100).
 
    Optional keys in `homelab-auth-secrets` for the login-event outbox (NM-4, see `INTERFACES.md` §2 "data-service"):
@@ -239,7 +255,14 @@ the hint fails the signature check and `/connect/logout` answers `400` without e
 1. Generate the encoded secret. Create the plaintext, e.g. `openssl rand -hex 32` (bcrypt uses only the first 72
    bytes). `htpasswd` prompts for it, so it stays out of the shell history:
    `printf '{bcrypt}%s\n' "$(htpasswd -nBC 10 "" | tr -d ':\n')"`. The client application gets the plaintext; auth-service gets the `{bcrypt}` value.
-2. Update secret (single quotes, the hash contains `$`): `kubectl patch secret homelab-auth-secrets -n apps --type merge -p '{"stringData":{"new-client-secret":"<{bcrypt} value>"}}'`
+2. Update the secret; paste the `{bcrypt}` value at the prompt:
+   ```bash
+   (
+     printf 'New client secret, {bcrypt} value: '; IFS= read -rs VALUE; echo
+     printf '{"stringData":{"new-client-secret":"%s"}}' "$VALUE" |
+       kubectl patch secret homelab-auth-secrets -n apps --type merge --patch-file /dev/stdin
+   )
+   ```
 3. Add client config to `application.yaml`
 4. Add env var reference to `k8s/deployment.yaml`
 5. Restart service (see "Restart service")
@@ -304,7 +327,10 @@ Fix, per client (owner action; the plaintext the client application uses does no
    plaintext **without** any `{noop}` prefix. Before storing it, check it against the plaintext (`htpasswd -v`
    prompts and prints `Password for user x correct.`):
 ```bash
-f=$(mktemp); printf 'x:%s\n' '<hash without the {bcrypt} prefix>' > "$f"; htpasswd -v "$f" x; rm -f "$f"
+(
+  printf 'Hash without the {bcrypt} prefix: '; IFS= read -rs HASH; echo
+  f=$(mktemp); printf 'x:%s\n' "$HASH" > "$f"; htpasswd -v "$f" x; rm -f "$f"
+)
 ```
 2. Configured value: for `device-service`, `litellm`, `furchert-ch` and `data-service` playbook 59 adds the `{noop}`
    prefix itself and gives the consumer the same variable, so their switch needs the playbook change of homelab#154 first. The
@@ -831,6 +857,7 @@ SQL
 | `DEVICE_SERVICE_CLIENT_SECRET` | `homelab-auth-secrets` | Yes | device-service OIDC client secret |
 | `APP_PASSWORD_BCRYPT_STRENGTH` | Config | No | bcrypt cost for user passwords, 10–16 (default 12); client secrets always use 10 |
 | `LITELLM_CLIENT_SECRET` | `homelab-auth-secrets` | Yes | LiteLLM OIDC client secret |
+| `FURCHERT_CH_CLIENT_SECRET` | `homelab-auth-secrets` | Yes | furchert-ch OIDC client secret |
 | `CLAUDE_MCP_HUB_CLIENT_SECRET` | `homelab-auth-secrets` (`claude-mcp-hub-client-secret`) | No | `claude-mcp-hub` client secret, `{bcrypt}` cost 10; blank = client not seeded |
 | `CLAUDE_MCP_HUB_ALLOWED_USERS` | `homelab-auth-secrets` (`claude-mcp-hub-allowed-users`) | No | Usernames allowed to use `claude-mcp-hub`, comma-separated, exact spelling; empty = everyone rejected |
 | `CLAUDE_CLUB_MCP_CLIENT_SECRET` | `homelab-auth-secrets` (`claude-club-mcp-client-secret`) | No | `claude-club-mcp` client secret, `{bcrypt}` cost 10; blank = client not seeded |
