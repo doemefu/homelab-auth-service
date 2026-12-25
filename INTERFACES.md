@@ -753,7 +753,7 @@ These endpoints are **unauthenticated** and accessible without tokens.
 
 The deployment uses:
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget)
-- **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
+- **Liveness Probe:** `GET /actuator/health/liveness` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
 
 Each probe waits up to 5 s for the answer.

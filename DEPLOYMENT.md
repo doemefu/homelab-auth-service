@@ -159,17 +159,14 @@ If this stalls, revert the change (`git revert` the merge commit on `main`). Wit
 ## Health checks & monitoring
 
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget). JVM startup takes 65-95s at the 1 CPU limit on the fastest node (mba1) and can exceed 150s under contention on the 4-core node; the budget keeps roughly 2x margin over the worst observed case.
-- **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
+- **Liveness Probe:** `GET /actuator/health/liveness` (10s period, 3 failures), without the database, because a restart does not repair a database outage
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
 - **Probe timeout:** `timeoutSeconds: 5` for all three
 - **Endpoints:** `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`, `/actuator/info` (unauthenticated)
 - **Resources:** 1 CPU limit / 100m request, 512Mi memory limit / 256Mi request
 
-**Pending: move the liveness probe.** `/actuator/health` includes the database, so a database outage also restarts the
-pod, which does not help. `/actuator/health/liveness` does not. The manifest still uses the old path on purpose: Flux
-applies it before the new image runs, and images without this endpoint answer it with a redirect to `/login`. Once the
-image with the endpoint is live, change `livenessProbe` in `k8s/deployment.yaml` to `/actuator/health/liveness`. A later
-rollback to an older image needs the old path first.
+**Rollback:** images before `main-20261225T172913` do not have `/actuator/health/liveness`. Set `livenessProbe` in
+`k8s/deployment.yaml` back to `/actuator/health` before a rollback to one of them.
 
 ### Memory and session limits
 

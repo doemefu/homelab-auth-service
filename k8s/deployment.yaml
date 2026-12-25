@@ -149,7 +149,7 @@ spec:
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness   # without the database: a restart does not repair it
               port: 8080
             periodSeconds: 10
             timeoutSeconds: 5
