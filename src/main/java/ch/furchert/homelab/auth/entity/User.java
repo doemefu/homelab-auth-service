@@ -34,6 +34,13 @@ public class User {
     @Column(nullable = false, length = 10)
     private String status = "ACTIVE";
 
+    /**
+     * Sign-ins older than this no longer stand for the account ({@code AccountSignIn}). {@code UserService} sets it
+     * on creation, password reset, and a change of username, role or status. The epoch accepts every sign-in.
+     */
+    @Column(name = "sign_in_valid_from", nullable = false)
+    private Instant signInValidFrom = Instant.EPOCH;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 

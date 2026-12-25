@@ -32,13 +32,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 /**
  * Setting a user to INACTIVE revokes the user's authorizations (refresh tokens) and consents, like
  * deleting the user (#107). Reactivation restores nothing: the user has to sign in again and sees the
- * consent page again. A login session opened before the user was deactivated or deleted gets no token.
+ * consent page again. A login session opened before the user was deactivated or deleted gets no code.
  * Real database, real authorization-code flow.
  */
 class UserDeactivationRevocationTest extends AbstractIntegrationTest {
 
     private static final String FC = "furchert-ch";
-    private static final String FC_SECRET = "furchert-ch-secret";
     private static final String FC_CALLBACK = "https://furchert.test.local/api/auth/callback/furchert-ch";
 
     @Autowired
@@ -91,7 +90,7 @@ class UserDeactivationRevocationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void aLoginSessionFromBeforeDeactivationOrDeletionGetsNoToken() throws Exception {
+    void aLoginSessionFromBeforeDeactivationOrDeletionGetsNoCode() throws Exception {
         AuthCodeFlow flow = new AuthCodeFlow(mockMvc, objectMapper, userRepository, passwordEncoder, jdbc, jwkSource);
         AuthCodeFlow.Req req = new AuthCodeFlow.Req(FC, FC_CALLBACK, "openid profile email", null);
         for (String username : List.of("fcpaused", "fcgone")) {
@@ -106,11 +105,8 @@ class UserDeactivationRevocationTest extends AbstractIntegrationTest {
                 userService.deleteUser(id);
             }
 
-            AuthCodeFlow.Pkce p = AuthCodeFlow.pkce();
-            MvcResult again = mockMvc.perform(AuthCodeFlow.authorize(req, p).session(session)).andReturn();
-            String code = AuthCodeFlow.param(again.getResponse().getRedirectedUrl(), "code");
-            flow.exchangeBasic(FC, FC_SECRET, code, FC_CALLBACK, p, null)
-                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("invalid_grant"));
+            MvcResult again = mockMvc.perform(AuthCodeFlow.authorize(req, AuthCodeFlow.pkce()).session(session)).andReturn();
+            assertThat(again.getResponse().getRedirectedUrl()).endsWith("/login").doesNotContain("code=");
         }
     }
 }

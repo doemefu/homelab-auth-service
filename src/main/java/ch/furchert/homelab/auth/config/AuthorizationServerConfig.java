@@ -1,12 +1,12 @@
 package ch.furchert.homelab.auth.config;
 
-import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
-import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.AccountSignIn;
 import ch.furchert.homelab.auth.security.AuditingAuthorizationConsentService;
 import ch.furchert.homelab.auth.security.BoundedAuthorizationService;
 import ch.furchert.homelab.auth.security.ClientAuthenticationErrorHandler;
 import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
+import ch.furchert.homelab.auth.security.ClientUserAllowlist;
 import ch.furchert.homelab.auth.security.IdTokenRejectingValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.OidcUserInfoMapper;
@@ -40,7 +40,6 @@ import org.springframework.security.config.annotation.web.configuration.OAuth2Au
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
-import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
@@ -78,7 +77,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 @Configuration
@@ -319,8 +317,7 @@ public class AuthorizationServerConfig {
      * Adds JWT claims:
      * <ul>
      *   <li>{@code role}: the role at sign-in if the {@code users} table still has it, otherwise
-     *       {@code USER}. Only fires for user-driven grants (principal with a ROLE_ authority); a deleted
-     *       or INACTIVE user gets {@code invalid_grant} instead of a token.</li>
+     *       {@code USER}. Every grant except client_credentials.</li>
      *   <li>{@code device_id}: the clientId of the registered client, added ONLY for
      *       client_credentials access tokens whose client_kind = 'device'. Mosquitto's
      *       JWT plugin uses this for MQTT ACL evaluation.</li>
@@ -332,11 +329,14 @@ public class AuthorizationServerConfig {
      * </ul>
      * Tokens of any grant other than client_credentials whose authorized scopes contain a service scope
      * ({@link ServiceScopes}) are refused with {@code invalid_grant} (#143), and so are user grants without a
-     * passkey confirmation for clients that require one ({@link PasskeyRequirement}, #108).
+     * passkey confirmation for clients that require one ({@link PasskeyRequirement}, #108). User grants whose sign-in
+     * no longer stands for the account ({@link AccountSignIn}) get {@code invalid_grant} for every client, and so does
+     * the exchange of a code when the user is not on the client's allowlist; a refresh does not check the allowlist.
      */
     @Bean
     public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer(ClientKindLookup clientKindLookup,
-                                                                    UserRepository userRepository,
+                                                                    AccountSignIn accountSignIn,
+                                                                    ClientUserAllowlist clientUserAllowlist,
                                                                     PasskeyRequirement passkeyRequirement) {
         return context -> {
             boolean isAccessToken = OAuth2TokenType.ACCESS_TOKEN.equals(context.getTokenType());
@@ -361,6 +361,17 @@ public class AuthorizationServerConfig {
                         "This client is not configured", null));
             }
             AuthorizationGrantType grant = context.getAuthorizationGrantType();
+            // The stored authorization keeps the principal from sign-in, so the account is checked on every token,
+            // before any client-specific shaping. This also covers a row that a refresh wrote back after a revocation.
+            User user = AuthorizationGrantType.CLIENT_CREDENTIALS.equals(grant) ? null
+                    : accountSignIn.accountOf(context.getPrincipal())
+                    .orElseThrow(() -> new OAuth2AuthenticationException(new OAuth2Error(
+                            OAuth2ErrorCodes.INVALID_GRANT, "A new sign-in is required", null)));
+            if (AuthorizationGrantType.AUTHORIZATION_CODE.equals(grant)
+                    && !clientUserAllowlist.permits(context.getRegisteredClient(), user.getUsername())) {
+                throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
+                        "The user is not allowed for this client", null));
+            }
             String clientId = context.getRegisteredClient().getClientId();
             String audience = oidcClientProperties.findClient(clientId)
                     .map(OidcClientProperties.ClientDefinition::getAccessTokenAudience)
@@ -380,22 +391,9 @@ public class AuthorizationServerConfig {
                 addServiceAudiences(context);
             }
 
-            // role claim — only for user-driven grants (ROLE_* authorities). The login session and stored
-            // authorizations keep the principal from sign-in, so the users row is checked on every token:
-            // a deleted or INACTIVE user gets none, and a role that differs from the one at sign-in (role
-            // change, or a username reused after a rename) yields USER until the user signs in again.
-            Optional<String> loginRole = context.getPrincipal().getAuthorities().stream()
-                    .map(GrantedAuthority::getAuthority)
-                    .filter(a -> a.startsWith("ROLE_"))
-                    .map(a -> a.substring("ROLE_".length()))
-                    .findFirst();
-            if (loginRole.isPresent()) {
-                User user = userRepository.findByUsername(context.getPrincipal().getName())
-                        .filter(u -> "ACTIVE".equals(u.getStatus()))
-                        .orElseThrow(() -> new OAuth2AuthenticationException(new OAuth2Error(
-                                OAuth2ErrorCodes.INVALID_GRANT, "User is not active", null)));
-                String role = user.getRole().name().equals(loginRole.get()) ? loginRole.get() : Role.USER.name();
-                context.getClaims().claim("role", role);
+            // A role that differs from the one at sign-in yields USER until the user signs in again.
+            if (user != null) {
+                context.getClaims().claim("role", AccountSignIn.roleOf(user, context.getPrincipal()).name());
             }
 
             // device_id claim — client_credentials access tokens for device clients

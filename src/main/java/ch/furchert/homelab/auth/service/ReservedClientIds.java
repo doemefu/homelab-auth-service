@@ -51,7 +51,8 @@ public class ReservedClientIds {
 
     /**
      * Serialises user creates/renames against device-client creates until the surrounding transaction
-     * ends, so both sides see each other's committed names. Call inside a transaction, before the checks.
+     * ends, so both sides see each other's committed names. Call inside a transaction, before the checks and after
+     * every lock on a {@code users} row (lock order: {@code ApiCaller}).
      */
     public void lockIdentityNamespace() {
         jdbcTemplate.execute("SELECT pg_advisory_xact_lock(" + IDENTITY_NAMESPACE_LOCK + ")");

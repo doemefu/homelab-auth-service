@@ -1,5 +1,7 @@
 package ch.furchert.homelab.auth.config;
 
+import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.ApiAccountValidator;
 import ch.furchert.homelab.auth.security.ApiAudienceValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.LoginThrottleFilter;
@@ -59,7 +61,7 @@ public class SecurityConfig {
      */
     @Bean
     @Order(2)
-    public SecurityFilterChain apiSecurityFilterChain(HttpSecurity http, JwtDecoder jwtDecoder) {
+    public SecurityFilterChain apiSecurityFilterChain(HttpSecurity http, JwtDecoder jwtDecoder, UserRepository users) {
         http
                 .securityMatcher("/api/v1/**")
                 .authorizeHttpRequests(auth -> auth
@@ -81,7 +83,9 @@ public class SecurityConfig {
                 .oauth2ResourceServer(rs -> rs
                         // The JwtDecoder bean plus this API's own audience (docs/054, #101), for this chain
                         // only: the bean also authenticates /userinfo, which every relying party calls.
-                        .jwt(jwt -> jwt.decoder(ApiAudienceValidator.restrict(jwtDecoder))
+                        // A user's token must also still match the account.
+                        .jwt(jwt -> jwt.decoder(ApiAccountValidator.restrict(
+                                        ApiAudienceValidator.restrict(jwtDecoder), users))
                                 .jwtAuthenticationConverter(jwtAuthenticationConverter()))
                 )
                 .exceptionHandling(ex -> ex
