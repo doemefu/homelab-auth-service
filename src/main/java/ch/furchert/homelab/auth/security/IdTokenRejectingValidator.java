@@ -24,6 +24,11 @@ public class IdTokenRejectingValidator implements OAuth2TokenValidator<Jwt> {
 
     @Override
     public OAuth2TokenValidatorResult validate(Jwt token) {
-        return token.hasClaim(AZP) ? OAuth2TokenValidatorResult.failure(ID_TOKEN) : OAuth2TokenValidatorResult.success();
+        return isIdToken(token) ? OAuth2TokenValidatorResult.failure(ID_TOKEN) : OAuth2TokenValidatorResult.success();
+    }
+
+    /** @return whether this server issued the token as an ID token; the caller has verified the signature */
+    public static boolean isIdToken(Jwt token) {
+        return token.hasClaim(AZP);
     }
 }

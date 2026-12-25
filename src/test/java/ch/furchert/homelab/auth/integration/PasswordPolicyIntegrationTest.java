@@ -121,7 +121,7 @@ class PasswordPolicyIntegrationTest extends AbstractIntegrationTest {
         login(username, "a-wrong-passphrase-123", "/login?error");
         assertThat(storedHash(username)).isEqualTo(legacy);
 
-        login(username, password, "/");
+        login(username, password, "/login?signed-in");
         String upgraded = storedHash(username);
         assertThat(upgraded).matches("\\{bcrypt}\\$2a\\$12\\$.{53}");
         assertThat(passwordEncoder.matches(password, upgraded)).isTrue();

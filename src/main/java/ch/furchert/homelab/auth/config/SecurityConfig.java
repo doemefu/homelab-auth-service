@@ -3,6 +3,7 @@ package ch.furchert.homelab.auth.config;
 import ch.furchert.homelab.auth.security.ApiAudienceValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.LoginThrottleFilter;
+import ch.furchert.homelab.auth.security.SignInRequestCache;
 import jakarta.servlet.DispatcherType;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -20,10 +21,13 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.access.AccessDeniedHandlerImpl;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.header.writers.ContentSecurityPolicyHeaderWriter;
 import org.springframework.security.web.header.writers.DelegatingRequestMatcherHeaderWriter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.util.Assert;
 
 import java.util.ArrayList;
@@ -97,6 +101,10 @@ public class SecurityConfig {
      * Chain 3: stateful form-login chain for the OIDC login page and actuator.
      * CSRF is enabled (default) to protect the session-based login form.
      * The failed-attempt throttle (#104) runs right before the form-login filter, after CSRF.
+     * <p>
+     * A sign-in form whose session has ended leads back to the form instead of a 403, and a sign-in that no request
+     * is waiting for ends on a page of its own ({@link SignInRequestCache} decides what waits). The framework's
+     * failure handler is replaced because it keeps the submitted form fields in the session.
      */
     @Bean
     @Order(3)
@@ -104,13 +112,17 @@ public class SecurityConfig {
         http
                 .securityMatcher(LOGIN_URL, "/actuator/**", "/swagger-ui.html", "/swagger-ui/**", "/api-docs", "/api-docs/**")
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(LOGIN_URL, "/actuator/health", "/actuator/info").permitAll()
+                        .requestMatchers(LOGIN_URL, "/actuator/health", "/actuator/health/liveness",
+                                "/actuator/health/readiness", "/actuator/info").permitAll()
                         .anyRequest().authenticated()
                 )
                 .formLogin(form -> form
                         .loginPage(LOGIN_URL)
+                        .defaultSuccessUrl(LOGIN_URL + "?signed-in")
+                        .failureHandler((request, response, failure) -> response.sendRedirect(LOGIN_URL + "?error"))
                         .permitAll()
                 )
+                .exceptionHandling(ex -> ex.accessDeniedHandler(loginPageForExpiredForm()))
                 .sessionManagement(session -> session
                         .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
                 )
@@ -122,6 +134,19 @@ public class SecurityConfig {
                         new ContentSecurityPolicyHeaderWriter(LOGIN_PAGE_CSP))));
 
         return http.build();
+    }
+
+    /** On {@code POST /login} only a missing or outdated CSRF token is refused, that is a form whose session has ended. */
+    private static AccessDeniedHandler loginPageForExpiredForm() {
+        RequestMatcher loginPost = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, LOGIN_URL);
+        AccessDeniedHandler forbidden = new AccessDeniedHandlerImpl();
+        return (request, response, denied) -> {
+            if (loginPost.matches(request)) {
+                response.sendRedirect(LOGIN_URL + "?expired");
+            } else {
+                forbidden.handle(request, response, denied);
+            }
+        };
     }
 
     /**

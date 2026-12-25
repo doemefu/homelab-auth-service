@@ -145,8 +145,41 @@ If this stalls, revert the change (`git revert` the merge commit on `main`). Wit
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget). JVM startup takes 65-95s at the 1 CPU limit on the fastest node (mba1) and can exceed 150s under contention on the 4-core node; the budget keeps roughly 2x margin over the worst observed case.
 - **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
-- **Endpoints:** `/actuator/health`, `/actuator/info` (unauthenticated)
+- **Endpoints:** `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`, `/actuator/info` (unauthenticated)
 - **Resources:** 1 CPU limit / 100m request, 512Mi memory limit / 256Mi request
+
+**Pending: move the liveness probe.** `/actuator/health` includes the database, so a database outage also restarts the
+pod, which does not help. `/actuator/health/liveness` does not. The manifest still uses the old path on purpose: Flux
+applies it before the new image runs, and images without this endpoint answer it with a redirect to `/login`. Once the
+image with the endpoint is live, change in `k8s/deployment.yaml`: `livenessProbe` to `/actuator/health/liveness`, and
+`timeoutSeconds: 5` for all three probes (default 1 s). A later rollback to an older image needs the old path first.
+
+### Memory and session limits
+
+`JAVA_TOOL_OPTIONS=-Xmx160m` in the Deployment sets the heap for the 512Mi limit. Without it the JVM takes a quarter of
+the limit, 128 MB. Measured on 2026-12-25 with the packaged jar, JDK 25, 1 CPU and 512Mi (arm64 container):
+
+| | |
+|---|---|
+| Live heap after start | about 40 MB |
+| One session without a sign-in, longest saved request (4 KB) | about 6 KB |
+| Live heap with 5000 such sessions and 200 busy request threads | 88 MB |
+| Memory outside the heap after start / after load with 200 request threads | about 185 MB / 265 MB |
+| Process memory under that load with `-Xmx160m` | 425 MiB |
+
+- The rest of the limit is reserve: code cache and metaspace still grow over weeks. With `-Xmx192m` the same load would
+  come close to 460 MiB. Raise `-Xmx` only together with the memory limit.
+- `app.session.max-anonymous` (3000, about 19 MB) belongs to this heap; `APP_SESSION_MAX_ANONYMOUS` overrides it,
+  `APP_SESSION_ANONYMOUS_TIMEOUT` (`15m`) the idle time. When the limit is reached, one WARN per minute reports it:
+  `More than 3000 sessions without a sign-in (app.session.max-anonymous): <n> oldest dropped since the last message`.
+  Sign-ins still work then, but a user who leaves the form open may see "This page was open for too long".
+  If the message keeps coming, look at the request rate of `/login` and `/oauth2/authorize` at the edge.
+- The body limit (64 KB) is fixed in `RequestBodyLimitFilter`; `server.tomcat.max-http-form-post-size` has the same value.
+
+### Migration V15
+
+V15 adds `created_at` and the lookup indexes to `oauth2_authorization`. It is additive: the previous image runs on the
+new schema, so a rollback is a plain revert of the merge commit; keep the migration file. It needs V14 applied before it.
 
 ---
 
@@ -765,6 +798,9 @@ SQL
 | `CLAUDE_MCP_HUB_ALLOWED_USERS` | `homelab-auth-secrets` (`claude-mcp-hub-allowed-users`) | No | Usernames allowed to use `claude-mcp-hub`, comma-separated, exact spelling; empty = everyone rejected |
 | `CLAUDE_CLUB_MCP_CLIENT_SECRET` | `homelab-auth-secrets` (`claude-club-mcp-client-secret`) | No | `claude-club-mcp` client secret, `{bcrypt}` cost 10; blank = client not seeded |
 | `CLAUDE_CLUB_MCP_ALLOWED_USERS` | `homelab-auth-secrets` (`claude-club-mcp-allowed-users`) | No | Usernames allowed to use `claude-club-mcp`, comma-separated, exact spelling; empty = everyone rejected |
+| `JAVA_TOOL_OPTIONS` | Config | No | JVM options; the Deployment sets the maximum heap ("Memory and session limits") |
+| `APP_SESSION_MAX_ANONYMOUS` | Config | No | Maximum number of sessions without a sign-in (default 3000) |
+| `APP_SESSION_ANONYMOUS_TIMEOUT` | Config | No | Idle time of a session before the sign-in (default `15m`) |
 | `APP_JWT_KEY_ID` | Config | No | JWK `kid` of the signing key (default `auth-service-v1`); bump on every key rotation, never blank |
 | `APP_LOGIN_THROTTLE_ENABLED` | Config | No | `false` disables the failed-attempt throttle (#104); default `true` |
 

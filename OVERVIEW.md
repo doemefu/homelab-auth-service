@@ -47,7 +47,7 @@ auth-service (this service)
 | | Password Reset | Admin can reset any user, users can reset own with current password |
 | | Status Management | Users can be `ACTIVE` or `INACTIVE` |
 | **Administration** | Admin API | Full user CRUD with role elevation |
-| | Token Cleanup | Automatic purge of expired OAuth2 authorizations (hourly) |
+| | Token Cleanup | Automatic purge of expired OAuth2 authorizations and of consent pages older than one hour (every 10 minutes) |
 | | Health Checks | `/actuator/health` for liveness/readiness |
 | | OpenAPI Docs | Swagger UI at `/swagger-ui.html`, in-cluster only |
 
