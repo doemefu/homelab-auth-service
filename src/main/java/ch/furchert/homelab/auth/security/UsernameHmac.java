@@ -41,8 +41,12 @@ public class UsernameHmac {
      * @throws IllegalStateException if no key is configured (callers check the feature flag first)
      */
     public String hash(String username) {
-        String normalized = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
-        return hmacHex(normalized);
+        return hmacHex(username == null ? "" : normalize(username));
+    }
+
+    /** The form of a name that is hashed; two names with the same form are the same account. */
+    public static String normalize(String username) {
+        return username.trim().toLowerCase(Locale.ROOT);
     }
 
     /** Hash of a fresh random value, in the format of {@link #hash}. */

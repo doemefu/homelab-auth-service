@@ -27,14 +27,19 @@ import static org.mockito.Mockito.*;
 @ExtendWith(OutputCaptureExtension.class)
 class LoginEventRecorderTest {
 
-    private final ReservedClientIds names = mock(ReservedClientIds.class);
+    private final AccountNames names = mock(AccountNames.class);
+    private final AtomicLong nanos = new AtomicLong();
 
     private static LoginEvent event() {
         return event(LoginEvent.FAILURE, "alice");
     }
 
     private static LoginEvent event(String outcome, String username) {
-        return new LoginEvent(UUID.randomUUID(), Instant.now(), outcome, "203.0.113.7", "cf-connecting-ip",
+        return event(outcome, username, "203.0.113.7");
+    }
+
+    private static LoginEvent event(String outcome, String username, String ip) {
+        return new LoginEvent(UUID.randomUUID(), Instant.now(), outcome, ip, "cf-connecting-ip",
                 username, LoginEvent.SUCCESS.equals(outcome) ? username : null, "Mozilla/5.0 TestAgent");
     }
 
@@ -45,7 +50,7 @@ class LoginEventRecorderTest {
     }
 
     private LoginEventRecorder recorder(LoginEventOutboxRepository repo, LoginEventProperties props) {
-        return new LoginEventRecorder(repo, names, new UsernameHmac(props), props);
+        return new LoginEventRecorder(repo, names, new UsernameHmac(props), props, nanos::get);
     }
 
     /** Submits one event and returns the username hash it is stored with. */
@@ -97,39 +102,119 @@ class LoginEventRecorderTest {
         verify(repo, timeout(2000)).insert(any(), any());
     }
 
-    @Test
-    void failuresFollowTheBurstAndRateWhileSuccessesAlwaysPass(CapturedOutput output) throws Exception {
-        LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
-        LoginEventProperties props = properties();
-        props.setFailureBurst(3);
-        props.setFailuresPerMinute(60);
-        AtomicLong nanos = new AtomicLong();
-        LoginEventRecorder recorder = new LoginEventRecorder(repo, names, new UsernameHmac(props), props, nanos::get);
+    /** An IPv4 address of its own for every {@code i} below 65536. */
+    private static String ip(int i) {
+        return "10.0." + i / 256 + "." + i % 256;
+    }
 
-        for (int i = 0; i < 5; i++) {
-            recorder.submit(event(i % 2 == 0 ? LoginEvent.FAILURE : LoginEvent.LOCKED, "alice"));   // 3 of 5 stored
-            recorder.submit(event(LoginEvent.SUCCESS, "alice"));                                    // 5 of 5 stored
+    private static void verifyStored(LoginEventOutboxRepository repo, int times, String outcome, String username) {
+        verify(repo, times(times)).insert(
+                argThat(e -> outcome.equals(e.outcome()) && username.equals(e.username())), any());
+    }
+
+    @Test
+    void floodFromOneNetworkLeavesOtherNetworksAndSuccessesRecorded(CapturedOutput output) throws Exception {
+        LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
+        LoginEventRecorder recorder = recorder(repo, properties());
+        for (int i = 0; i < 500; i++) {
+            recorder.submit(event(LoginEvent.FAILURE, "flood", "2001:db8:0:1::" + Integer.toHexString(i + 1)));
         }
-        nanos.addAndGet(TimeUnit.SECONDS.toNanos(2));
-        for (int i = 0; i < 3; i++) {
-            recorder.submit(event());                                                               // 2 of 3 stored
-        }
-        nanos.addAndGet(TimeUnit.HOURS.toNanos(1));
-        for (int i = 0; i < 5; i++) {
-            recorder.submit(event());                                                               // the burst again
+        recorder.submit(event(LoginEvent.FAILURE, "other", "198.51.100.1"));
+        recorder.submit(event(LoginEvent.LOCKED, "locked", "198.51.100.2"));
+        recorder.submit(event(LoginEvent.SUCCESS, "alice", "2001:db8:0:1::1"));
+        nanos.addAndGet(LoginEventRecorder.DROP_WARN_INTERVAL_NANOS);
+        for (int i = 0; i < 31; i++) {
+            recorder.submit(event(LoginEvent.FAILURE, "later", "2001:db8:0:1::1"));
         }
         recorder.shutdown();
 
-        verify(repo, times(5)).insert(argThat(e -> LoginEvent.SUCCESS.equals(e.outcome())), any());
-        verify(repo, times(3 + 2 + 3)).insert(argThat(e -> !LoginEvent.SUCCESS.equals(e.outcome())), any());
-        // First drop at once, the other three with the next drop after the interval: counts only.
-        assertThat(output).contains("Dropped 1 login event(s)").contains("Dropped 3 login event(s)")
-                .doesNotContain("alice").doesNotContain("203.0.113.7").doesNotContain("TestAgent");
+        verifyStored(repo, 60, LoginEvent.FAILURE, "flood");     // the burst
+        verifyStored(repo, 30, LoginEvent.FAILURE, "later");     // one minute of refill
+        verifyStored(repo, 1, LoginEvent.FAILURE, "other");
+        verifyStored(repo, 1, LoginEvent.LOCKED, "locked");
+        verifyStored(repo, 1, LoginEvent.SUCCESS, "alice");
+        // The first drop is logged at once, the other 439 with the next one after the interval.
+        assertThat(output).contains("interval: 1 over a network budget, 0 over the account")
+                .contains("interval: 440 over a network budget, 0 over the account")
+                .doesNotContain("flood").doesNotContain("2001:db8").doesNotContain("TestAgent");
+    }
+
+    @Test
+    void floodOfUnknownNamesLeavesExistingAccountsAndSuccessesRecorded(CapturedOutput output) throws Exception {
+        LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
+        LoginEventProperties props = properties();
+        props.setQueueCapacity(10_000);     // this test is about the budgets, not about the speed of the queue
+        when(names.contains("alice")).thenReturn(true);
+        LoginEventRecorder recorder = recorder(repo, props);
+        for (int i = 0; i < 3000; i++) {
+            recorder.submit(event(LoginEvent.FAILURE, "nobody", ip(i)));
+            if (i % 30 == 0) {
+                recorder.submit(event(LoginEvent.FAILURE, "alice", ip(10_000 + i)));
+                recorder.submit(event(LoginEvent.LOCKED, "locked", ip(20_000 + i)));
+                recorder.submit(event(LoginEvent.SUCCESS, "alice", ip(i)));
+            }
+        }
+        recorder.shutdown();
+
+        verifyStored(repo, 300, LoginEvent.FAILURE, "nobody");
+        verifyStored(repo, 100, LoginEvent.FAILURE, "alice");
+        verifyStored(repo, 100, LoginEvent.LOCKED, "locked");
+        verifyStored(repo, 100, LoginEvent.SUCCESS, "alice");
+        assertThat(output).contains("0 over the account budget, 1 over the budget for unknown names, 0 because");
+    }
+
+    @Test
+    void existingAccountsHaveTheirOwnBudgetAndSuccessesHaveNone() throws Exception {
+        LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
+        LoginEventProperties props = properties();
+        props.setQueueCapacity(10_000);
+        when(names.contains("alice")).thenReturn(true);
+        LoginEventRecorder recorder = recorder(repo, props);
+        for (int i = 0; i < 1000; i++) {
+            recorder.submit(event(LoginEvent.FAILURE, "alice", ip(i)));
+            recorder.submit(event(LoginEvent.SUCCESS, "alice", ip(i)));
+        }
+        recorder.submit(event(LoginEvent.FAILURE, "nobody", ip(5000)));
+        recorder.shutdown();
+
+        verifyStored(repo, 300, LoginEvent.FAILURE, "alice");
+        verifyStored(repo, 1000, LoginEvent.SUCCESS, "alice");
+        verifyStored(repo, 1, LoginEvent.FAILURE, "nobody");
+    }
+
+    @Test
+    void aQuarterOfTheQueueStaysFreeForSuccesses(CapturedOutput output) throws Exception {
+        LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(inv -> {
+            started.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(repo).insert(any(), any());
+        LoginEventProperties props = properties();
+        props.setQueueCapacity(8);
+        LoginEventRecorder recorder = recorder(repo, props);
+
+        recorder.submit(event(LoginEvent.SUCCESS, "first"));     // runs, blocks in insert
+        assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+        for (int i = 0; i < 20; i++) {
+            recorder.submit(event());                            // 6 of the 8 slots
+        }
+        recorder.submit(event(LoginEvent.SUCCESS, "second"));
+        recorder.submit(event(LoginEvent.SUCCESS, "third"));
+        release.countDown();
+        recorder.shutdown();
+
+        verifyStored(repo, 6, LoginEvent.FAILURE, "alice");
+        verifyStored(repo, 1, LoginEvent.SUCCESS, "second");
+        verifyStored(repo, 1, LoginEvent.SUCCESS, "third");
+        assertThat(output).contains("1 because the queue was full");
     }
 
     @Test
     void failureForAnAccountNameKeepsTheStableHash() throws Exception {
-        when(names.isUsernameTaken("Alice")).thenReturn(true);
+        when(names.contains("Alice")).thenReturn(true);
         assertThat(storedHash(event(LoginEvent.FAILURE, "Alice")))
                 .isEqualTo(new UsernameHmac(properties()).hash("alice"));
     }
@@ -146,7 +231,7 @@ class LoginEventRecorderTest {
 
     @Test
     void failedLookupGivesARandomHashAndLogsNoName(CapturedOutput output) throws Exception {
-        when(names.isUsernameTaken("alice")).thenThrow(new IllegalStateException("lookup of alice failed"));
+        when(names.contains("alice")).thenThrow(new IllegalStateException("lookup of alice failed"));
         assertThat(storedHash(event())).matches("[0-9a-f]{64}")
                 .isNotEqualTo(new UsernameHmac(properties()).hash("alice"));
         assertThat(output).contains("IllegalStateException").doesNotContain("alice");
@@ -163,7 +248,7 @@ class LoginEventRecorderTest {
     @Test
     void lookupRunsOnTheRecorderThread() throws Exception {
         AtomicReference<String> thread = new AtomicReference<>();
-        when(names.isUsernameTaken("alice")).thenAnswer(inv -> {
+        when(names.contains("alice")).thenAnswer(inv -> {
             thread.set(Thread.currentThread().getName());
             return true;
         });

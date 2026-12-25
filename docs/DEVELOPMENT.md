@@ -467,8 +467,8 @@ curl -s http://localhost:8080/oauth2/jwks | jq
 After first deploy (or when setting up a fresh local database), insert the initial admin:
 
 ```bash
-# Generate BCrypt hash for password
-HASH=$(htpasswd -bnBC 12 "" yourpassword | tr -d ':\n')
+# Generate BCrypt hash for password (htpasswd prompts for it twice)
+HASH=$(htpasswd -nBC 12 "" | tr -d ':\n')
 
 # Insert into database
  echo "INSERT INTO users (username, email, password_hash, role, status) VALUES ('admin', 'admin@homelab.local', '${HASH}', 'ADMIN', 'ACTIVE');" | \
