@@ -1,7 +1,9 @@
 package ch.furchert.homelab.auth.integration;
 
 import ch.furchert.homelab.auth.AbstractIntegrationTest;
+import ch.furchert.homelab.auth.config.ClientSecretEncoder;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties;
+import ch.furchert.homelab.auth.dto.CreateUserRequest;
 import ch.furchert.homelab.auth.dto.ResetPasswordRequest;
 import ch.furchert.homelab.auth.dto.UpdateUserRequest;
 import ch.furchert.homelab.auth.entity.Role;
@@ -10,6 +12,7 @@ import ch.furchert.homelab.auth.exception.InvalidInputException;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.security.LoginThrottle;
+import ch.furchert.homelab.auth.service.DeviceClientService;
 import ch.furchert.homelab.auth.service.UserService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,10 +32,13 @@ import org.springframework.test.context.event.ApplicationEvents;
 import org.springframework.test.context.event.RecordApplicationEvents;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +49,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.web.context.HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -75,6 +84,10 @@ class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
     LoginThrottleProperties throttleProperties;
     @Autowired
     ApplicationEvents events;
+    @Autowired
+    DeviceClientService deviceClientService;
+    @MockitoSpyBean
+    ClientSecretEncoder clientSecretEncoder;
     @MockitoSpyBean
     PasswordEncoder passwordEncoder;
 
@@ -98,7 +111,7 @@ class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
 
     /** In a transaction of its own, as another request would do it. */
     private static void inAnotherRequest(Runnable change) {
-        CompletableFuture.runAsync(change).join();
+        CompletableFuture.runAsync(change).orTimeout(20, TimeUnit.SECONDS).join();
     }
 
     private void onceAfterEncoding(String password, Runnable change) {
@@ -221,6 +234,56 @@ class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
     void aLoginIsRefusedWhenTheAccountChangesDuringThePasswordCheck() throws Exception {
         onceAfterChecking(PASSWORD, this::adminResets);
         assertRefused(login());
+    }
+
+    private static CreateUserRequest newUser(String name) {
+        return new CreateUserRequest(name, name + "@test.local", OWN_CHANGE, null);
+    }
+
+    @Test
+    void aUserIsCreatedWithoutATransactionDuringTheHashingAndTheNameIsCheckedAgainAfterIt() {
+        List<Boolean> inTransaction = new ArrayList<>();
+        String name = username + "-n";
+        doAnswer(call -> {
+            inTransaction.add(TransactionSynchronizationManager.isActualTransactionActive());
+            Object hash = call.callRealMethod();
+            if (inTransaction.size() == 1) {
+                inAnotherRequest(() -> userService.createUser(newUser(name)));
+            }
+            return hash;
+        }).when(passwordEncoder).encode(OWN_CHANGE);
+
+        assertThatThrownBy(() -> userService.createUser(newUser(name)))
+                .isInstanceOf(InvalidInputException.class).hasMessage("username already in use");
+
+        assertThat(inTransaction).containsExactly(false, false);
+        assertThat(users.findByUsername(name)).isPresent();
+    }
+
+    @Test
+    void aDeviceClientIsCreatedWithoutATransactionDuringTheHashingAndTheNameIsCheckedAgainAfterIt() {
+        List<Boolean> inTransaction = new ArrayList<>();
+        String clientId = "ccdev" + UUID.randomUUID().toString().substring(0, 8);
+        PasswordEncoder real = clientSecretEncoder.encoder();
+        PasswordEncoder observed = mock(PasswordEncoder.class);
+        doReturn(observed).when(clientSecretEncoder).encoder();
+        when(observed.encode(any())).thenAnswer(call -> {
+            inTransaction.add(TransactionSynchronizationManager.isActualTransactionActive());
+            if (inTransaction.size() == 1) {
+                inAnotherRequest(() -> deviceClientService.create(clientId, null));
+            }
+            return real.encode(call.getArgument(0));
+        });
+
+        try {
+            assertThatThrownBy(() -> deviceClientService.create(clientId, null))
+                    .isInstanceOf(ResourceConflictException.class).hasMessage("client already exists");
+
+            assertThat(inTransaction).containsExactly(false, false);
+            assertThat(deviceClientService.get(clientId).clientId()).isEqualTo(clientId);
+        } finally {
+            deviceClientService.delete(clientId);
+        }
     }
 
     /** The password was right, but for the event listeners it is one failed login. */

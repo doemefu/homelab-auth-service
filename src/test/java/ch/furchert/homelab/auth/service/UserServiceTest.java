@@ -373,7 +373,8 @@ class UserServiceTest {
     @Test
     void createUser_withReservedClientId_throwsAndSavesNothing() {
         CreateUserRequest request = new CreateUserRequest("Furchert-CH", "fc@example.com", "password123", null);
-        when(reservedClientIds.isReserved("Furchert-CH")).thenReturn(true);
+        // Taken while the password was hashed: the check under the lock decides.
+        when(reservedClientIds.isReserved("Furchert-CH")).thenReturn(false, true);
 
         assertThatThrownBy(() -> userService.createUser(request))
                 .isInstanceOf(ResourceConflictException.class)

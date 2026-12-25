@@ -47,7 +47,8 @@ public class AccountSignIn {
      * When the password was confirmed; a refresh and a passkey step-up keep it. The storage of the authorization
      * writes it as a decimal number and reads it back less than one microsecond off, which does not matter here: a
      * login and a change of the same account wait for each other's row lock ({@link AccountLoginProvider}), so their
-     * times are at least one database round trip apart.
+     * times are at least one database round trip apart. A creation stores a whole second, and the SQL runbook uses the
+     * database clock; there the exact order does not matter.
      */
     static Optional<Instant> passwordConfirmedAt(Authentication signIn) {
         return signIn.getAuthorities().stream()

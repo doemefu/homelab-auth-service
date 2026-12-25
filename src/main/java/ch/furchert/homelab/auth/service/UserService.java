@@ -43,10 +43,36 @@ public class UserService {
     private final TransactionOperations transactions;
     private final ApiCaller apiCaller;
 
-    @Transactional
+    /**
+     * The bcrypt work is done before the transaction, so no lock is held meanwhile. The checks before it only give the
+     * answer early; the ones under the lock decide.
+     */
     public UserResponse createUser(CreateUserRequest request) {
-        apiCaller.check();
-        reservedClientIds.lockIdentityNamespace();
+        requireAvailable(request);
+        passwordPolicy.check("password", request.password(), request.username(), request.email());
+        String passwordHash = passwordEncoder.encode(request.password());
+
+        return transactions.execute(status -> {
+            apiCaller.check();
+            reservedClientIds.lockIdentityNamespace();
+            requireAvailable(request);
+
+            User user = new User();
+            user.setUsername(request.username());
+            user.setEmail(request.email());
+            user.setPasswordHash(passwordHash);
+            user.setRole(request.role() != null ? request.role() : Role.USER);
+            // An earlier holder of this username may still have a login session. Whole seconds, like the iat of a
+            // token, so that a token issued in the same second is accepted by the admin API. Limit: a session from the
+            // very second of the creation counts as one of the new user; stored authorizations are deleted in any case.
+            user.setSignInValidFrom(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+            revokeAuthorizations(request.username());
+
+            return UserResponse.from(userRepository.save(user));
+        });
+    }
+
+    private void requireAvailable(CreateUserRequest request) {
         if (reservedClientIds.isReserved(request.username())) {
             throw usernameReserved();
         }
@@ -56,23 +82,6 @@ public class UserService {
         if (userRepository.existsByEmail(request.email())) {
             throw invalid("email already in use", "email", "already in use");
         }
-
-        passwordPolicy.check("password", request.password(), request.username(), request.email());
-
-        Role role = request.role() != null ? request.role() : Role.USER;
-
-        User user = new User();
-        user.setUsername(request.username());
-        user.setEmail(request.email());
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
-        user.setRole(role);
-        // An earlier holder of this username may still have a login session. Whole seconds, like the iat of a token,
-        // so that a token issued in the same second is accepted by the admin API. Limit: a session from the very
-        // second of the creation counts as one of the new user; stored authorizations are deleted in any case.
-        user.setSignInValidFrom(Instant.now().truncatedTo(ChronoUnit.SECONDS));
-        revokeAuthorizations(request.username());
-
-        return UserResponse.from(userRepository.save(user));
     }
 
     public UserPage listUsers(int page, int size) {
