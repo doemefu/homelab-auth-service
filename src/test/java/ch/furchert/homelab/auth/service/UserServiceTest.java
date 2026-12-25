@@ -13,9 +13,11 @@ import ch.furchert.homelab.auth.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -23,7 +25,10 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.support.TransactionOperations;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
@@ -50,6 +55,8 @@ class UserServiceTest {
     private ReservedClientIds reservedClientIds;
     @Mock
     private PasswordPolicy passwordPolicy;
+    @Spy
+    private TransactionOperations transactions = TransactionOperations.withoutTransaction();
 
     @InjectMocks
     private UserService userService;
@@ -184,7 +191,7 @@ class UserServiceTest {
     @Test
     void updateUser_withNewUsername_updatesSuccessfully() {
         UpdateUserRequest request = new UpdateUserRequest("updateduser", null, null, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.existsByUsername("updateduser")).thenReturn(false);
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
@@ -200,7 +207,7 @@ class UserServiceTest {
     @Test
     void updateUser_withEmailOnly_updatesSuccessfully() {
         UpdateUserRequest request = new UpdateUserRequest(null, "new@example.com", null, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.existsByEmail("new@example.com")).thenReturn(false);
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
@@ -212,7 +219,7 @@ class UserServiceTest {
     @Test
     void updateUser_settingInactiveRevokesAuthorizationsAndConsents() {
         UpdateUserRequest request = new UpdateUserRequest(null, null, null, "INACTIVE");
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
         userService.updateUser(1L, request);
@@ -226,7 +233,7 @@ class UserServiceTest {
     void updateUser_settingActiveRevokesNothing() {
         existingUser.setStatus("INACTIVE");
         UpdateUserRequest request = new UpdateUserRequest(null, null, null, "ACTIVE");
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
         userService.updateUser(1L, request);
@@ -238,7 +245,7 @@ class UserServiceTest {
     @Test
     void updateUser_changingRoleRevokesAuthorizationsAndConsents() {
         UpdateUserRequest request = new UpdateUserRequest(null, null, Role.ADMIN, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
         userService.updateUser(1L, request);
@@ -251,7 +258,7 @@ class UserServiceTest {
     @Test
     void updateUser_sameRoleRevokesNothing() {
         UpdateUserRequest request = new UpdateUserRequest(null, null, Role.USER, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
         userService.updateUser(1L, request);
@@ -265,7 +272,7 @@ class UserServiceTest {
         User user = new User();
         user.setId(1L);
         user.setUsername("testuser");
-        when(userRepository.findById(1L)).thenReturn(Optional.of(user));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(user));
 
         userService.deleteUser(1L);
 
@@ -277,7 +284,7 @@ class UserServiceTest {
         User user = new User();
         user.setId(7L);
         user.setUsername("testuser");
-        when(userRepository.findById(7L)).thenReturn(Optional.of(user));
+        when(userRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(user));
 
         userService.deleteUser(7L);
 
@@ -289,7 +296,7 @@ class UserServiceTest {
 
     @Test
     void deleteUser_whenNotFound_throwsResourceNotFound() {
-        when(userRepository.findById(99L)).thenReturn(Optional.empty());
+        when(userRepository.findByIdForUpdate(99L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> userService.deleteUser(99L))
                 .isInstanceOf(ResourceNotFoundException.class);
@@ -299,6 +306,7 @@ class UserServiceTest {
     void resetPassword_asAdmin_doesNotRequireCurrentPassword() {
         ResetPasswordRequest request = new ResetPasswordRequest(null, "newpassword123");
         when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
@@ -315,6 +323,7 @@ class UserServiceTest {
     void resetPassword_asSelf_requiresCorrectCurrentPassword() {
         ResetPasswordRequest request = new ResetPasswordRequest("oldpassword", "newpassword123");
         when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(passwordEncoder.matches("oldpassword", "$2a$12$hash")).thenReturn(true);
         when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
@@ -351,6 +360,7 @@ class UserServiceTest {
     void resetPassword_asAdmin_savesNewPasswordHash() {
         ResetPasswordRequest request = new ResetPasswordRequest(null, "newpassword123");
         when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
@@ -375,7 +385,7 @@ class UserServiceTest {
     @Test
     void updateUser_renameToReservedClientId_throwsWithoutRevokingOrSaving() {
         UpdateUserRequest request = new UpdateUserRequest("device-service", null, null, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(reservedClientIds.isReserved("device-service")).thenReturn(true);
 
         assertThatThrownBy(() -> userService.updateUser(1L, request))
@@ -390,12 +400,81 @@ class UserServiceTest {
     @Test
     void updateUser_withoutRename_skipsReservationCheck() {
         UpdateUserRequest request = new UpdateUserRequest(null, "new@example.com", null, null);
-        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
         when(userRepository.existsByEmail("new@example.com")).thenReturn(false);
         when(userRepository.save(any(User.class))).thenReturn(existingUser);
 
         userService.updateUser(1L, request);
 
         verifyNoInteractions(reservedClientIds);
+    }
+
+    @Test
+    void createUser_acceptsSignInsFromTheCurrentSecondOn() {
+        when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
+        Instant before = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+
+        userService.createUser(new CreateUserRequest("newuser", "new@example.com", "password123", null));
+
+        ArgumentCaptor<User> saved = ArgumentCaptor.forClass(User.class);
+        verify(userRepository).save(saved.capture());
+        assertThat(saved.getValue().getSignInValidFrom()).isBetween(before, Instant.now());
+        assertThat(saved.getValue().getSignInValidFrom().getNano()).isZero();
+    }
+
+    @Test
+    void updateUser_onlyAChangedNameRoleOrStatusRequiresANewSignIn() {
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.save(any(User.class))).thenReturn(existingUser);
+
+        userService.updateUser(1L, new UpdateUserRequest("testuser", "new@example.com", Role.USER, "ACTIVE"));
+        assertThat(existingUser.getSignInValidFrom()).isEqualTo(Instant.EPOCH);
+
+        for (UpdateUserRequest change : List.of(new UpdateUserRequest("renamed", null, null, null),
+                new UpdateUserRequest(null, null, Role.ADMIN, null),
+                new UpdateUserRequest(null, null, null, "INACTIVE"),
+                new UpdateUserRequest(null, null, null, "ACTIVE"))) {
+            existingUser.setSignInValidFrom(Instant.EPOCH);
+            Instant before = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            userService.updateUser(1L, change);
+            assertThat(existingUser.getSignInValidFrom()).as("%s", change).isBetween(before, Instant.now());
+        }
+    }
+
+    @Test
+    void resetPassword_requiresANewSignIn() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(existingUser));
+        when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
+        Instant before = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+        userService.resetPassword(1L, new ResetPasswordRequest(null, "newpassword123"), "admin", true);
+
+        assertThat(existingUser.getSignInValidFrom()).isBetween(before, Instant.now());
+    }
+
+    @Test
+    void resetPassword_asSelf_checksAChangedHashOnceMoreThenAnswersAConflict() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(existingUser));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(withHash("second")))
+                .thenReturn(Optional.of(withHash("third")));
+        when(passwordEncoder.matches(anyString(), anyString())).thenReturn(true);
+        when(passwordEncoder.encode("newpassword123")).thenReturn("$2a$12$newhash");
+
+        assertThatThrownBy(() -> userService.resetPassword(1L,
+                new ResetPasswordRequest("oldpassword", "newpassword123"), "testuser", false))
+                .isInstanceOf(ResourceConflictException.class).hasMessage("account was changed, try again");
+
+        verify(passwordEncoder).matches("oldpassword", "$2a$12$hash");
+        verify(passwordEncoder).matches("oldpassword", "second");
+        verify(userRepository, never()).save(any());
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    private static User withHash(String hash) {
+        User user = new User();
+        user.setUsername("testuser");
+        user.setPasswordHash(hash);
+        return user;
     }
 }

@@ -1,6 +1,7 @@
 package ch.furchert.homelab.auth.integration;
 
 import ch.furchert.homelab.auth.AbstractIntegrationTest;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -9,6 +10,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors;
 import org.springframework.test.web.servlet.MockMvc;
@@ -38,10 +40,19 @@ class MvcRequestErrorIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired
     MockMvc mockMvc;
+    @Autowired
+    JdbcTemplate jdbc;
 
     private static RequestPostProcessor admin() {
         return SecurityMockMvcRequestPostProcessors.jwt()
                 .authorities(new SimpleGrantedAuthority("ROLE_ADMIN")).jwt(j -> j.subject("wa147-admin"));
+    }
+
+    /** A login session needs its account. */
+    @BeforeEach
+    void createUser() {
+        jdbc.update("INSERT INTO users (username, email, password_hash) VALUES ('wa147-user', 'wa147@test.local', 'x') "
+                + "ON CONFLICT DO NOTHING");
     }
 
     private static RequestPostProcessor signedIn() {

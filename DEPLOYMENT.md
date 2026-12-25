@@ -674,6 +674,26 @@ then the row, as in step 4.
 
 ---
 
+### Account changes and existing sign-ins
+
+`users.sign_in_valid_from` (Flyway V14) is the moment from which sign-ins stand for the account. The service sets it when
+it creates a user, on a password reset, and when the username, role or status changes; older login sessions, grants and
+admin API tokens are refused (`INTERFACES.md` §1 "When a New Sign-In Is Required"). Rows from before V14 have the epoch,
+so their sessions and grants stay valid until the first change.
+
+- **Changes with SQL do not set it.** Prefer the API. To require a new sign-in from one user without another change:
+```bash
+kubectl -n apps exec -i postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -v ON_ERROR_STOP=1 -v name='<username>' <<'SQL'
+UPDATE users SET sign_in_valid_from = now() WHERE username = :'name';
+SQL
+# expected: UPDATE 1
+```
+- **`login refused: sign_in_valid_from of the account is in the future`** in the log: the clock was ahead when the
+  account was changed, or it is behind now. Check the node time (`timedatectl` on the node of the pod); then run the
+  statement above, or wait until that moment has passed.
+- **Rollback:** an older image runs on the V14 schema. It neither reads nor sets the column, so repeat a change that has
+  to end existing sign-ins after the return to the newer image. Keep the migration file when the change is reverted.
+
 ## Troubleshooting
 
 ### Service fails to start - Flyway
@@ -698,6 +718,7 @@ then the row, as in step 4.
 - Issuer mismatch? Set `app.oidc.issuer=https://auth.furchert.ch`
 - Forward headers? Set `server.forward-headers-strategy=native`
 - Multiple pods? Scale to 1 or add session backend
+- Correct password refused right after an account change? See Runbooks > Account changes and existing sign-ins
 
 ### Pod/Image issues
 ```bash

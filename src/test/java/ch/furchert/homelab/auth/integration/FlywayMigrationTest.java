@@ -42,6 +42,15 @@ class FlywayMigrationTest extends AbstractIntegrationTest {
         assertThat(columnDefault).contains("sso");
     }
 
+    @Test
+    void usersWrittenWithoutTheSignInColumnAcceptEverySignIn() {
+        // V14 is additive: existing rows and the inserts of an older image get the epoch.
+        Map<String, Object> user = jdbcTemplate.queryForMap("INSERT INTO users (username, email, password_hash) "
+                + "VALUES ('v14-user', 'v14-user@test.local', 'x') RETURNING id, extract(epoch FROM sign_in_valid_from)::int AS s");
+        jdbcTemplate.update("DELETE FROM users WHERE id = ?", user.get("id"));
+        assertThat(user.get("s")).isEqualTo(0);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"created_at", "updated_at"})
     void consentTableHasTimestampColumnsWithDefaults(String column) {
