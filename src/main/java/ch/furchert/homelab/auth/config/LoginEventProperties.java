@@ -13,8 +13,9 @@ import java.time.Duration;
  * <p>
  * Budgets of the failure and locked events: first one per client network, then one for events whose name belongs
  * to an account and one for all other names. The last two bound the rows: with the defaults
- * 72 h x 60 min x (15 + 30) + 300 + 300 = 195 000, below {@code max-failure-rows} (200 000). Keep it that way when
- * changing a value, or the purge removes rows before the TTL. Success events have no budget.
+ * 72 h x 60 min x (15 + 30) + 300 + 300 = 195 000 without a restart, below {@code max-failure-rows} (200 000); each
+ * restart allows up to 600 more. Keep the sum below the limit when changing a value, or the purge removes rows
+ * before the TTL. Success events have no budget.
  */
 @ConfigurationProperties(prefix = "app.login-events")
 @Getter

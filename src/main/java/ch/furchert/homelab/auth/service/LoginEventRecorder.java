@@ -23,8 +23,8 @@ import java.util.function.LongSupplier;
  * (docs/060 §7.6). A full queue drops the event: telemetry must never fail or slow a login.
  * Failure and locked events also pass budgets ({@link LoginEventProperties}): one per client network before the
  * queue, then one for names of existing accounts and a separate one for all other names. They use at most three
- * quarters of the queue. None of this applies to successes. Drops and insert errors are logged at WARN (expected backpressure, not an ERROR),
- * rate-limited, and without IPs, usernames or user agents.
+ * quarters of the queue. None of this applies to successes. Drops and insert errors are logged at WARN (expected
+ * backpressure, not an ERROR), rate-limited, and without IPs, usernames or user agents.
  * <p>
  * The account lookup ({@link AccountNames}) runs here, off the login path: a submitted name of an existing account
  * gets the stable {@link UsernameHmac#hash}, any other name {@link UsernameHmac#random}.
@@ -120,7 +120,7 @@ public class LoginEventRecorder {
 
     private void insertWithinBudget(LoginEvent event) {
         // locked is only published for a loaded account, so only a failure needs the lookup.
-        boolean account = LoginEvent.LOCKED.equals(event.outcome()) || isAccountName(event.username());
+        boolean account = LoginEvent.LOCKED.equals(event.outcome()) || accountNames.contains(event.username());
         if (!(account ? accountBudget : unknownNameBudget).tryTake(nanoTime.getAsLong())) {
             drop(account ? DropReason.ACCOUNT : DropReason.UNKNOWN_NAME);
             return;
@@ -142,16 +142,6 @@ public class LoginEventRecorder {
 
     private long takeCount(DropReason reason) {
         return droppedSinceLastWarn.get(reason).getAndSet(0);
-    }
-
-    private boolean isAccountName(String username) {
-        try {
-            return accountNames.contains(username);
-        } catch (RuntimeException e) {
-            // Class name only, as below.
-            log.warn("Could not look up the accounts for login events: {}", e.getClass().getSimpleName());
-            return false;
-        }
     }
 
     private void insert(LoginEvent event, String hash) {

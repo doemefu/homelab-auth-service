@@ -284,7 +284,7 @@ it server-side to call the data-service network-monitoring API
 uses the existing furchert-ch client secret.
 
 ```bash
-curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
+printf 'user = "furchert-ch:%s"\n' "$OIDC_CLIENT_SECRET" | curl -s -K - \
   -d 'grant_type=client_credentials&scope=netmon:read' \
   http://auth-service.apps.svc.cluster.local:8080/oauth2/token
 ```
@@ -318,7 +318,7 @@ data-service accepts a token only with its own audience `https://data.furchert.c
 **and** the scope; a token with a `role` claim gets `403`.
 
 ```bash
-curl -s -u "furchert-ch:${OIDC_CLIENT_SECRET}" \
+printf 'user = "furchert-ch:%s"\n' "$OIDC_CLIENT_SECRET" | curl -s -K - \
   -d 'grant_type=client_credentials&scope=analytics:write' \
   http://auth-service.apps.svc.cluster.local:8080/oauth2/token
 ```
@@ -342,7 +342,7 @@ no redirect URIs. It is seeded from `application.yaml` on the first boot where i
 secret is set; while the secret is blank the seeder skips it.
 
 ```bash
-curl -s -u "data-service:${AUTH_CLIENT_SECRET}" \
+printf 'user = "data-service:%s"\n' "$AUTH_CLIENT_SECRET" | curl -s -K - \
   -d 'grant_type=client_credentials&scope=login-events:read' \
   http://auth-service.apps.svc.cluster.local:8080/oauth2/token
 ```
@@ -374,7 +374,7 @@ curl -s -u "data-service:${AUTH_CLIENT_SECRET}" \
 |---|---|
 | `outcome` | `success`; `locked` = the account is not `ACTIVE` (checked before the password); `failure` = anything else |
 | `clientIp`, `ipSource` | `CF-Connecting-IP` when it holds a valid IP literal (`cf-connecting-ip`), else the request's remote address (`remote-addr`). Tomcat's RemoteIpValve can already derive the remote address from `X-Forwarded-For`, so both are header-derived; they are trusted only from the callers the NetworkPolicy admits ("Important Notes", item 5, "Client IP"). `clientIp` is `null` when neither is a valid IP. |
-| `usernameHmac` | Lowercase hex `HMAC-SHA256(LOGIN_EVENT_HMAC_KEY, lowercase(trim(submitted username)))` when that name belongs to an existing account (compared without case; a new or renamed account counts after at most 1 s), so failures can be matched to the successes of the same account. For any other submitted name it is the HMAC of a fresh random value: same format, different for every event, not usable for grouping. The key never leaves auth-service. |
+| `usernameHmac` | Lowercase hex `HMAC-SHA256(LOGIN_EVENT_HMAC_KEY, lowercase(trim(submitted username)))` when that name belongs to an existing account (compared without case; a new or renamed account counts after at most 1 s), so failures can be matched to the successes of the same account. For any other submitted name it is the HMAC of a fresh random value: same format, different for every event, not usable for grouping. When a read of the account names fails, the names of the last successful read stay in use; until the first successful read after a start, every `failure` gets the random value. The key never leaves auth-service. |
 | `subject` | Plaintext username, set **only** for `success` |
 | `userAgent` | Truncated to 512 characters; `null` when absent |
 
@@ -395,10 +395,11 @@ fails or slows down because of telemetry. `failure` and `locked` events also hav
 What is over a budget is dropped and counted per reason in the same WARN. These events use
 at most three quarters of the queue; the rest stays free for `success`, which has no budget.
 Every 10 minutes rows whose `recorded_at` is older than 72 h are purged, then the oldest
-`failure` and `locked` rows above 200 000 (the default budgets allow at most 195 000 in 72 h);
-`success` rows always stay for the 72 h. Counts of `failure` and `locked` events are therefore
-a lower bound. Privacy: log lines never contain IPs, usernames or user agents, but
-`homelabdb` dumps and Longhorn snapshots capture up to 72 h of outbox rows.
+`failure` and `locked` rows above 200 000 (the default budgets allow at most 195 000 in 72 h
+without a restart; each restart allows up to 600 more); `success` rows always stay for the
+72 h. Counts of `failure` and `locked` events are therefore a lower bound. Privacy: log lines
+never contain IPs, usernames or user agents, but `homelabdb` dumps and Longhorn snapshots
+capture up to 72 h of outbox rows.
 
 **Configuration.**
 
@@ -900,9 +901,11 @@ that accepts them until their `exp` (see revocation note in *Important Notes*).
 ### Requesting a Device Token
 
 ```bash
-curl -u terra1:<clientSecret> \
-  -d 'grant_type=client_credentials' \
-  https://auth.furchert.ch/oauth2/token
+(
+  printf 'Client secret: '; IFS= read -rs CLIENT_SECRET; echo
+  printf 'user = "terra1:%s"\n' "$CLIENT_SECRET" |
+    curl -K - -d 'grant_type=client_credentials' https://auth.furchert.ch/oauth2/token
+)
 ```
 
 Response — a 1-hour access token, **no refresh token** (devices

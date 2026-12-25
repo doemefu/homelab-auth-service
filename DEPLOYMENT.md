@@ -285,7 +285,10 @@ Fix, per client (owner action; the plaintext the client application uses does no
    plaintext **without** any `{noop}` prefix. Before storing it, check it against the plaintext (`htpasswd -v`
    prompts and prints `Password for user x correct.`):
 ```bash
-f=$(mktemp); printf 'x:%s\n' '<hash without the {bcrypt} prefix>' > "$f"; htpasswd -v "$f" x; rm -f "$f"
+(
+  printf 'Hash without the {bcrypt} prefix: '; IFS= read -rs HASH; echo
+  f=$(mktemp); printf 'x:%s\n' "$HASH" > "$f"; htpasswd -v "$f" x; rm -f "$f"
+)
 ```
 2. Configured value: for `device-service`, `litellm`, `furchert-ch` and `data-service` playbook 59 adds the `{noop}`
    prefix itself and gives the consumer the same variable, so their switch needs the playbook change of homelab#154 first. The

@@ -104,7 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_token   ON refresh_tokens(token);
 After first deploy, create the initial admin via `psql` directly:
 
 ```sql
--- Generate BCrypt hash first: htpasswd -bnBC 12 "" yourpassword | tr -d ':\n'
+-- Generate BCrypt hash first (htpasswd prompts for the password): htpasswd -nBC 12 "" | tr -d ':\n'
 INSERT INTO users (username, email, password_hash, role, status)
 VALUES ('admin', 'admin@homelab.local', '$2a$12$<your-bcrypt-hash>', 'ADMIN', 'ACTIVE');
 ```
@@ -120,13 +120,13 @@ One-time manual operator step — not in Flyway, not in application code.
 ```bash
 # Local dev keys (gitignored)
 mkdir -p src/main/resources/keys
-openssl genrsa -out src/main/resources/keys/private.pem 2048
-openssl rsa -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/main/resources/keys/private.pem
+openssl pkey -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
 
 # Test keys (separate pair — never reuse dev/prod keys in tests)
 mkdir -p src/test/resources/keys
-openssl genrsa -out src/test/resources/keys/private.pem 2048
-openssl rsa -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/test/resources/keys/private.pem
+openssl pkey -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
 ```
 
 ### Production (K8s)

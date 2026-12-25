@@ -25,8 +25,8 @@ This repository uses a structured documentation approach with four main guides a
 ```bash
 # 1. Generate RSA keys
 mkdir -p src/main/resources/keys
-openssl genrsa -out src/main/resources/keys/private.pem 2048
-openssl rsa -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/main/resources/keys/private.pem
+openssl pkey -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
 
 # 2. Port-forward PostgreSQL
 kubectl port-forward -n apps svc/postgresql 5432:5432

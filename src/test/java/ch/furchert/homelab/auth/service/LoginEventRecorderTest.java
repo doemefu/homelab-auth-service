@@ -8,6 +8,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -55,8 +57,14 @@ class LoginEventRecorderTest {
 
     /** Submits one event and returns the username hash it is stored with. */
     private String storedHash(LoginEvent event) throws Exception {
+        return storedHash(event, names);
+    }
+
+    private String storedHash(LoginEvent event, AccountNames accountNames) throws Exception {
         LoginEventOutboxRepository repo = mock(LoginEventOutboxRepository.class);
-        LoginEventRecorder recorder = recorder(repo, properties());
+        LoginEventProperties props = properties();
+        LoginEventRecorder recorder =
+                new LoginEventRecorder(repo, accountNames, new UsernameHmac(props), props, nanos::get);
         recorder.submit(event);
         recorder.shutdown();
         ArgumentCaptor<String> hash = ArgumentCaptor.forClass(String.class);
@@ -231,8 +239,10 @@ class LoginEventRecorderTest {
 
     @Test
     void failedLookupGivesARandomHashAndLogsNoName(CapturedOutput output) throws Exception {
-        when(names.contains("alice")).thenThrow(new IllegalStateException("lookup of alice failed"));
-        assertThat(storedHash(event())).matches("[0-9a-f]{64}")
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class)))
+                .thenThrow(new IllegalStateException("lookup of alice failed"));
+        assertThat(storedHash(event(), new AccountNames(jdbcTemplate, nanos::get))).matches("[0-9a-f]{64}")
                 .isNotEqualTo(new UsernameHmac(properties()).hash("alice"));
         assertThat(output).contains("IllegalStateException").doesNotContain("alice");
     }

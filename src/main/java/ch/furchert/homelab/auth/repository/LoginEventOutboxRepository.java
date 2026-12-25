@@ -67,7 +67,7 @@ public class LoginEventOutboxRepository {
 
     /**
      * Keeps the newest {@code maxRows} failure and locked rows and deletes the older ones; success rows are
-     * neither counted nor deleted. Walks the primary key.
+     * neither counted nor deleted. The subquery walks the primary key.
      *
      * @return number of rows deleted
      */

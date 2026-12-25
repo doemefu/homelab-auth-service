@@ -136,13 +136,13 @@ The service requires RSA key pairs for JWT signing. Generate separate keys for m
 ```bash
 # Main keys (for local development)
 mkdir -p src/main/resources/keys
-openssl genrsa -out src/main/resources/keys/private.pem 2048
-openssl rsa -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/main/resources/keys/private.pem
+openssl pkey -in src/main/resources/keys/private.pem -pubout -out src/main/resources/keys/public.pem
 
 # Test keys
 mkdir -p src/test/resources/keys
-openssl genrsa -out src/test/resources/keys/private.pem 2048
-openssl rsa -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out src/test/resources/keys/private.pem
+openssl pkey -in src/test/resources/keys/private.pem -pubout -out src/test/resources/keys/public.pem
 ```
 
 **IMPORTANT:** Do not commit local development keys from `src/main/resources/keys/`; that directory is gitignored. Test key files under `src/test/resources/keys/*.pem` are tracked as test fixtures, so only regenerate or replace them when intentionally updating test resources. For cluster deployment, keys are injected via the `homelab-auth-rsa-keys` K8s Secret.
