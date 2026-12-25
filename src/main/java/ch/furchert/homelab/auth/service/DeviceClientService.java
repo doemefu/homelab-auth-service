@@ -7,6 +7,8 @@ import ch.furchert.homelab.auth.dto.DeviceClientResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.security.ApiCaller;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownClientSecrets;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -56,6 +58,8 @@ public class DeviceClientService {
     private final ReservedClientIds reservedClientIds;
     private final TransactionOperations transactions;
     private final ApiCaller apiCaller;
+    private final HashingGate hashingGate;
+    private final KnownClientSecrets knownClientSecrets;
 
     /**
      * The secret is hashed before the transaction, so no lock is held meanwhile. The checks before it only give the
@@ -65,8 +69,11 @@ public class DeviceClientService {
         requireAvailable(clientId);
 
         String plaintextSecret = generateSecret();
-        String hashedSecret = Objects.requireNonNull(clientSecretEncoder.encoder().encode(plaintextSecret),
-                "PasswordEncoder returned null");
+        String hashedSecret;
+        try (HashingGate.Scope _ = hashingGate.use(HashingGate.Lane.RESERVED, null)) {
+            hashedSecret = Objects.requireNonNull(clientSecretEncoder.encoder().encode(plaintextSecret),
+                    "PasswordEncoder returned null");
+        }
         if (!hashedSecret.startsWith(BCRYPT_PREFIX)) {
             // DelegatingPasswordEncoder must emit a {bcrypt} prefix for the BCrypt
             // delegate to match on /oauth2/token authentication. Fail-fast to avoid
@@ -182,6 +189,7 @@ public class DeviceClientService {
         jdbcTemplate.update(
                 "DELETE FROM oauth2_registered_client WHERE id = ?", id);
         clientKindLookup.invalidate(id);
+        knownClientSecrets.forgetClient(clientId);
         log.info("Deleted device client '{}'", clientId);
     }
 

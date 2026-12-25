@@ -10,8 +10,11 @@ import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.exception.InvalidInputException;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.security.ApiCaller;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.LoginThrottle;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -42,6 +45,8 @@ public class UserService {
     private final PasswordPolicy passwordPolicy;
     private final TransactionOperations transactions;
     private final ApiCaller apiCaller;
+    private final LoginThrottle loginThrottle;
+    private final HashingGate hashingGate;
 
     /**
      * The bcrypt work is done before the transaction, so no lock is held meanwhile. The checks before it only give the
@@ -50,7 +55,7 @@ public class UserService {
     public UserResponse createUser(CreateUserRequest request) {
         requireAvailable(request);
         passwordPolicy.check("password", request.password(), request.username(), request.email());
-        String passwordHash = passwordEncoder.encode(request.password());
+        String passwordHash = encode(request.password());
 
         return transactions.execute(status -> {
             apiCaller.check();
@@ -172,11 +177,11 @@ public class UserService {
             if (request.currentPassword() == null || request.currentPassword().isBlank()) {
                 throw invalid("Current password is required", "currentPassword", "required");
             }
-            requireCurrentPassword(request, user);
+            requireCurrentPassword(id, request, user);
         }
 
         passwordPolicy.check("newPassword", request.newPassword(), user.getUsername(), user.getEmail());
-        String newHash = passwordEncoder.encode(request.newPassword());
+        String newHash = encode(request.newPassword());
         if (isAdmin) {
             storePassword(id, newHash, null);
             return;
@@ -184,16 +189,34 @@ public class UserService {
         Optional<User> changed = storePassword(id, newHash, user);
         if (changed.isPresent()) {
             // Usually a login that re-encoded the same password. Checked once more, then the caller has to retry.
-            requireCurrentPassword(request, changed.get());
+            requireCurrentPassword(id, request, changed.get());
             if (storePassword(id, newHash, changed.get()).isPresent()) {
                 throw accountChanged();
             }
         }
     }
 
-    private void requireCurrentPassword(ResetPasswordRequest request, User user) {
-        if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+    /** Counted per user, apart from the form login; a correct password resets the count. */
+    private void requireCurrentPassword(Long id, ResetPasswordRequest request, User user) {
+        LoginThrottle.Admission admission = loginThrottle.acquirePasswordCheck(id);
+        if (!admission.admitted()) {
+            throw new TooManyRequestsException(admission.retryAfter());
+        }
+        LoginThrottle.Outcome outcome = LoginThrottle.Outcome.NONE;
+        try (HashingGate.Scope _ = hashingGate.use(HashingGate.Lane.RESERVED, "password:" + id)) {
+            outcome = passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())
+                    ? LoginThrottle.Outcome.SUCCESS : LoginThrottle.Outcome.FAILURE;
+        } finally {
+            loginThrottle.complete(admission.ticket(), outcome);
+        }
+        if (outcome == LoginThrottle.Outcome.FAILURE) {
             throw invalid("Current password is incorrect", "currentPassword", "incorrect");
+        }
+    }
+
+    private String encode(String password) {
+        try (HashingGate.Scope _ = hashingGate.use(HashingGate.Lane.RESERVED, null)) {
+            return passwordEncoder.encode(password);
         }
     }
 

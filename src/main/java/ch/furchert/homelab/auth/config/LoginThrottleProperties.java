@@ -12,7 +12,7 @@ import org.springframework.validation.annotation.Validated;
 import java.time.Duration;
 
 /**
- * Failed-attempt throttle for form login and client authentication (#104), see
+ * Failed-attempt throttle for form login, the password change and client authentication (#104), see
  * {@link ch.furchert.homelab.auth.security.LoginThrottle}. Values are read on every attempt.
  */
 @ConfigurationProperties(prefix = "app.login-throttle")
@@ -34,6 +34,31 @@ public class LoginThrottleProperties {
     @NotNull
     private Limits ip = new Limits(8, Duration.ofMinutes(15), Duration.ofMinutes(15));
 
+    /**
+     * Per IPv6 /56, form login only. More than one /64 of the same /56 can fail before it locks, but not all 256.
+     */
+    @Valid
+    @NotNull
+    private Limits prefix56 = new Limits(40, Duration.ofMinutes(15), Duration.ofMinutes(15));
+
+    /**
+     * Per IPv6 /48, form login only. Never rejects by itself: over {@code max-failures} each /56 in it gets one failed
+     * attempt for {@code lock-duration}.
+     */
+    @Valid
+    @NotNull
+    private Limits prefix48 = new Limits(120, Duration.ofMinutes(15), Duration.ofMinutes(15));
+
+    /** Per known device. When locked, the device is treated like an unknown one. */
+    @Valid
+    @NotNull
+    private Limits device = new Limits(10, Duration.ofMinutes(15), Duration.ofMinutes(15));
+
+    /** Per user id: the current password in a change of the own password. */
+    @Valid
+    @NotNull
+    private Limits passwordChange = new Limits(10, Duration.ofMinutes(15), Duration.ofMinutes(5));
+
     /** Per (client IP, client_id), every client-authenticating endpoint. */
     @Valid
     @NotNull
@@ -48,12 +73,24 @@ public class LoginThrottleProperties {
     @NotNull
     private Limits clientId = new Limits(50, Duration.ofMinutes(5), Duration.ofMinutes(5));
 
-    /** A (username, network) pair with a successful login is exempt from the username lock this long. */
+    /**
+     * After this many rejections of one (client IP, client_id) within one lock or window, also a known secret is
+     * rejected until it ends. High, because the genuine client can share the address with others.
+     */
+    @Positive
+    private int maxRejectionsPerLock = 1000;
+
+    /** A browser is a known device of a user this long after the user's last sign-in there. */
     @NotNull
     @DurationMin(seconds = 1)
-    private Duration knownGoodTtl = Duration.ofDays(30);
+    private Duration knownDeviceTtl = Duration.ofDays(180);
 
-    /** Upper bound of tracked username keys and of tracked IP keys (each). */
+    /** A client secret stays known this long after its last use. */
+    @NotNull
+    @DurationMin(seconds = 1)
+    private Duration knownSecretTtl = Duration.ofDays(30);
+
+    /** Upper bound of the tracked keys of each kind; client keys have a fixed bound of their own. */
     @Positive
     private int maxEntries = 30_000;
 

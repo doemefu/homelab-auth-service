@@ -70,7 +70,7 @@
 <div class="card">
     <h1>furchert.ch</h1>
     <p th:if="${param.error}" class="error">Invalid username or password.</p>
-    <p th:if="${param.throttled}" class="error">Too many failed sign-in attempts. Wait a few minutes, then try again.</p>
+    <p th:if="${param.throttled}" class="error">Too many sign-in attempts. Please try again in a moment; after several failed attempts it can take up to 15 minutes.</p>
     <p th:if="${param.logout}" class="info">You have been signed out.</p>
     <p th:if="${param.expired}" class="error">This page was open for too long. Please sign in again.</p>
     <p th:if="${signedIn}" class="info">You are signed in. Open the application you want to use.</p>

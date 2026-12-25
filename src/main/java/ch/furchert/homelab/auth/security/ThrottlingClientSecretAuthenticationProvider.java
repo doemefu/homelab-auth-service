@@ -1,5 +1,6 @@
 package ch.furchert.homelab.auth.security;
 
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -24,7 +25,8 @@ import java.time.Duration;
  * {@link ClientSecretAuthenticationProvider}, so it covers every endpoint that authenticates clients
  * with {@code client_secret_basic}/{@code client_secret_post} and keys on exactly the client id that
  * SAS authenticates. Only {@code invalid_client} failures of a registered client with the presented method
- * allowed count (a wrong secret); unknown ids and method mismatches cost no bcrypt check and never count. A throttled attempt fails before the secret is checked, with
+ * allowed count (a wrong secret); unknown ids and method mismatches cost no bcrypt check and never count. A throttled
+ * attempt, or one that got no permit in time from the {@link HashingGate}, fails before the secret is checked, with
  * {@link ThrottledException} (rendered as 429 by {@link ClientAuthenticationErrorHandler}).
  * <p>
  * Never a Spring bean: an AuthenticationProvider bean would join the global authentication manager.
@@ -38,7 +40,7 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
 
         ThrottledException(Duration retryAfter) {
             super(new OAuth2Error("temporarily_unavailable",
-                    "Too many failed client authentication attempts; retry later.", null));
+                    "Too many client authentication attempts; retry later.", null));
             this.retryAfter = retryAfter;
         }
 
@@ -49,19 +51,21 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
 
     private final ClientSecretAuthenticationProvider delegate;
     private final LoginThrottle throttle;
+    private final HashingGate hashingGate;
     private final RegisteredClientRepository registeredClients;
 
     public ThrottlingClientSecretAuthenticationProvider(ClientSecretAuthenticationProvider delegate,
-                                                         LoginThrottle throttle,
+                                                         LoginThrottle throttle, HashingGate hashingGate,
                                                          RegisteredClientRepository registeredClients) {
         this.delegate = delegate;
         this.throttle = throttle;
+        this.hashingGate = hashingGate;
         this.registeredClients = registeredClients;
     }
 
     @Override
     public Authentication authenticate(Authentication authentication) {
-        if (!throttle.isEnabled() || !(authentication instanceof OAuth2ClientAuthenticationToken token)
+        if (!(authentication instanceof OAuth2ClientAuthenticationToken token)
                 || !usesSecret(token)) {
             return delegate.authenticate(authentication);
         }
@@ -72,7 +76,9 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
             throw new ThrottledException(admission.retryAfter());
         }
         LoginThrottle.Outcome outcome = LoginThrottle.Outcome.NONE;
-        try {
+        try (HashingGate.Scope _ = admission.known()
+                ? hashingGate.use(HashingGate.Lane.KNOWN_CLIENT, clientId)
+                : hashingGate.use(HashingGate.Lane.UNKNOWN_CLIENT, null)) {
             Authentication result = delegate.authenticate(authentication);
             outcome = result != null ? LoginThrottle.Outcome.SUCCESS : LoginThrottle.Outcome.NONE;
             return result;
@@ -81,6 +87,8 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
                 outcome = LoginThrottle.Outcome.FAILURE;
             }
             throw e;
+        } catch (TooManyRequestsException e) {
+            throw new ThrottledException(e.getRetryAfter());   // nothing was checked, so nothing is counted
         } finally {
             throttle.complete(admission.ticket(), outcome);
         }

@@ -3,6 +3,7 @@ package ch.furchert.homelab.auth.security;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.config.LoginThrottleProperties.Limits;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,8 +19,6 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.RequestContextHolder;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -32,7 +31,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,20 +40,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Failed-attempt throttle with temporary locks (#104). In memory only: one replica, and a restart
- * clears every counter, the known-good networks and the client fingerprints.
+ * Failed-attempt throttle with temporary locks (#104). The counters are in memory only: one replica, and a
+ * restart clears them.
  * <ul>
  *   <li>Form login ({@link LoginThrottleFilter}): one key per submitted username (lower-cased, trimmed)
- *   and one per client IP (IPv6 aggregated to its /64). A (username, network) pair that logged in
- *   successfully within {@code known-good-ttl} passes the username lock, and the IP lock unless the
- *   username is locked as well; it is still bounded by the number of attempts in flight.</li>
+ *   and one per client IP (IPv6 aggregated to its /64). IPv6 has two more keys: a /56 locks like a client IP,
+ *   with a higher limit, and a /48 over its limit puts its /56 networks into strict mode (below). An attempt
+ *   from a known device of the user ({@link KnownDevices}) passes all of them. It has a limit of its own;
+ *   after that it is treated like any other attempt until the limit's lock ends.</li>
+ *   <li>Current password in the password change ({@code UserService}): one key per user id, independent of
+ *   the form login.</li>
  *   <li>Client authentication ({@link ThrottlingClientSecretAuthenticationProvider}): one key per
- *   (client IP, client_id). A secret that already authenticated this client since the last restart
- *   passes the lock, so once a client has authenticated, nobody else can lock it out. The client IP comes
+ *   (client IP, client_id). A secret that has authenticated this client before ({@link KnownClientSecrets})
+ *   passes the lock from every network, so nobody else can lock the client out. Only when a pair has been
+ *   rejected {@code max-rejections-per-lock} times within one lock or window, everything from that pair is
+ *   rejected until it ends, so the number of secrets that can be tried is bounded. The client IP comes
  *   from a header that callers inside the cluster can forge, so a second, IP-independent key per client_id
  *   counts failures from all sources: past its threshold the client is in strict mode, where each tracked
  *   source gets one attempt at a time and is rejected after one failure until its window ends, without a
- *   lock (overflow keys keep their own bound). A known secret is always admitted. Strict mode does not stop a caller who forges
+ *   lock (overflow keys keep their own bound). Strict mode does not stop a caller who forges
  *   the header (#133).</li>
  * </ul>
  * Only failures count. {@code max-failures} failures inside {@code window} lock the key for
@@ -66,8 +69,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * positions cannot be predicted. When a table is full of active entries, a new key is counted on one of
  * {@value #OVERFLOW_SHARDS} overflow keys chosen by its secret-salted hash. An overflow key never locks: it
  * bounds failures within a short window ({@code 60 s}) and attempts in flight, and rejects fast with a
- * Retry-After of at most 60 s; a success never resets it. Nothing ever sleeps on a request thread. Log
- * lines never contain
+ * Retry-After of at most 60 s; a success never resets it. The throttle itself never waits; the wait for a hash
+ * is bounded by {@link HashingGate}. Log lines never contain
  * a username, an IP or a secret; client locks name the (registered) client id.
  * {@code users.status} is never touched and no authorization is revoked.
  */
@@ -81,9 +84,6 @@ public class LoginThrottle {
     public static final String OUTCOME_ATTRIBUTE = LoginThrottle.class.getName() + ".OUTCOME";
 
     static final int MAX_CLIENT_ENTRIES = 10_000;
-    static final int MAX_KNOWN_GOOD_USERS = 10_000;
-    static final int KNOWN_GOOD_NETWORKS_PER_USER = 8;
-    static final int FINGERPRINTS_PER_CLIENT = 4;
     static final int OVERFLOW_SHARDS = 256;
     static final Duration OVERFLOW_WINDOW = Duration.ofSeconds(60);
     private static final int EVICTION_SAMPLE = 16;
@@ -91,23 +91,29 @@ public class LoginThrottle {
     private static final long WARNING_INTERVAL_MILLIS = 60_000;
 
     enum Kind {
-        USER("username"), IP("client IP"), CLIENT("client"), CLIENT_ID("client id (all sources)");
+        USER("username", false), IP("client IP", true), IP56("client network (/56)", true),
+        IP48("client network (/48)", true), DEVICE("known device", false), PASSWORD("current password", false),
+        CLIENT("client", false), CLIENT_ID("client id (all sources)", true);
 
         final String label;
+        /** Used by several users or sources, so the success of one says nothing about the others. */
+        final boolean shared;
 
-        Kind(String label) {
+        Kind(String label, boolean shared) {
             this.label = label;
+            this.shared = shared;
         }
     }
 
-    /** How far an attempt is exempt: not at all, from locks only (in-flight bound kept), or completely. */
-    private enum Exemption { NONE, LOCK, FULL }
+    /** How far an attempt is exempt: not at all, until the key had too many rejections, or completely. */
+    private enum Exemption { NONE, KNOWN_SECRET, FULL }
 
     /** Salted SHA-256 digest of {@code kind:value}; fixed size whatever the input. */
     record Key(long a, long b, long c, long d) {
     }
 
-    record Counter(int failures, int inFlight, long windowStart, long lockedUntil) {
+    /** @param rejections in the current window or lock */
+    record Counter(int failures, int inFlight, long windowStart, long lockedUntil, int rejections) {
         boolean lockedAt(long now) {
             return lockedUntil > now;
         }
@@ -117,7 +123,12 @@ public class LoginThrottle {
         }
     }
 
-    public record Admission(boolean admitted, Ticket ticket, Duration retryAfter) {
+    /** @param known the attempt comes from a known device or has a known client secret, and passed because of it */
+    public record Admission(boolean admitted, Ticket ticket, Duration retryAfter, boolean known) {
+    }
+
+    /** One key that an attempt must pass. */
+    private record Demand(Kind kind, Key key, Exemption exemption, boolean strict) {
     }
 
     private record Slot(Kind kind, Key key, boolean overflow) {
@@ -129,34 +140,30 @@ public class LoginThrottle {
     /** Handle of one admitted attempt; only its first {@link #complete} counts. */
     public static final class Ticket {
         private final List<Slot> slots;
-        private final Key userKey;
-        private final Key networkKey;
         private final String clientId;
-        private final byte[] fingerprint;
-        private final boolean fingerprintExempt;
+        private final String fingerprint;
+        private final boolean knownSecret;
         private final AtomicBoolean completed = new AtomicBoolean();
 
-        private Ticket(List<Slot> slots, Key userKey, Key networkKey, String clientId, byte[] fingerprint,
-                       boolean fingerprintExempt) {
+        private Ticket(List<Slot> slots) {
+            this(slots, null, null, false);
+        }
+
+        private Ticket(List<Slot> slots, String clientId, String fingerprint, boolean knownSecret) {
             this.slots = slots;
-            this.userKey = userKey;
-            this.networkKey = networkKey;
             this.clientId = clientId;
             this.fingerprint = fingerprint;
-            this.fingerprintExempt = fingerprintExempt;
+            this.knownSecret = knownSecret;
         }
     }
 
     private final LoginThrottleProperties properties;
+    private final KnownClientSecrets knownSecrets;
     private final Clock clock;
     private final byte[] keySalt = new byte[32];
-    private final byte[] fingerprintKey = new byte[32];
     private final Map<Kind, ConcurrentHashMap<Key, Counter>> counters = new EnumMap<>(Kind.class);
     private final Map<Kind, Key[]> overflowKeys = new EnumMap<>(Kind.class);
     private final Set<Key> allOverflowKeys = new HashSet<>();
-    /** username key → (network key → last success); a few networks per username. */
-    private final ConcurrentHashMap<Key, Map<Key, Long>> knownGood = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, List<byte[]>> clientFingerprints = new ConcurrentHashMap<>();
     private final Map<Kind, AtomicLong> lastFullScan = new EnumMap<>(Kind.class);
     private final Map<Kind, AtomicLong> rejectedLocked = new EnumMap<>(Kind.class);
     private final Map<Kind, AtomicLong> rejectedInFlight = new EnumMap<>(Kind.class);
@@ -170,16 +177,15 @@ public class LoginThrottle {
     private volatile int clientCapacity = MAX_CLIENT_ENTRIES;
 
     @Autowired
-    public LoginThrottle(LoginThrottleProperties properties) {
-        this(properties, Clock.systemUTC());
+    public LoginThrottle(LoginThrottleProperties properties, KnownClientSecrets knownSecrets) {
+        this(properties, knownSecrets, Clock.systemUTC());
     }
 
-    LoginThrottle(LoginThrottleProperties properties, Clock clock) {
+    LoginThrottle(LoginThrottleProperties properties, KnownClientSecrets knownSecrets, Clock clock) {
         this.properties = properties;
+        this.knownSecrets = knownSecrets;
         this.clock = clock;
-        SecureRandom random = new SecureRandom();
-        random.nextBytes(keySalt);          // per process: table positions cannot be precomputed
-        random.nextBytes(fingerprintKey);   // per process: fingerprints are only compared in this process
+        new SecureRandom().nextBytes(keySalt);   // per process: table positions cannot be precomputed
         for (Kind kind : Kind.values()) {
             counters.put(kind, new ConcurrentHashMap<>());
             Key[] shards = new Key[OVERFLOW_SHARDS];
@@ -201,7 +207,7 @@ public class LoginThrottle {
                     describe(properties.getIp()), describe(properties.getClient()), describe(properties.getClientId()));
         } else {
             log.warn("Login throttle DISABLED (app.login-throttle.enabled=false): no brute-force protection "
-                    + "on POST /login and client authentication");
+                    + "on POST /login, the password change and client authentication");
         }
     }
 
@@ -215,37 +221,73 @@ public class LoginThrottle {
 
     // ---- form login -------------------------------------------------------------------------------
 
-    public Admission acquireLogin(String username, String clientIp) {
+    /** @param device what {@link KnownDevices#recognise} returned for this username; null for none */
+    public Admission acquireLogin(String username, String clientIp, @Nullable String device) {
         if (!isEnabled()) {
-            return new Admission(true, null, Duration.ZERO);
+            return unlimited();
         }
         long now = clock.millis();
-        String user = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
+        String user = username == null ? "" : UsernameHmac.normalize(username);
         String network = network(clientIp);
         if (network == null) {
             warnOnce(missingIpWarned, "no client IP; only the username key applies");
         }
-        Key userKey = key("user", user);
-        Key networkKey = network == null ? null : key("ip", network);
-        boolean knownNetwork = networkKey != null && isKnownGood(userKey, networkKey, now);
-
-        Reservation u = reserve(Kind.USER, userKey, now, knownNetwork ? Exemption.LOCK : Exemption.NONE);
-        if (!u.admitted()) {
-            return new Admission(false, null, u.retryAfter());
-        }
-        List<Slot> slots = new ArrayList<>(2);
-        slots.add(u.slot());
-        if (networkKey != null) {
-            Exemption ipExemption = knownNetwork && !u.lockedAtAcquire() ? Exemption.LOCK : Exemption.NONE;
-            Reservation i = reserve(Kind.IP, networkKey, now, ipExemption);
-            if (!i.admitted()) {
-                release(slots, now);
-                return new Admission(false, null, i.retryAfter());
+        List<Slot> slots = new ArrayList<>(5);
+        // Over the device's own limit the attempt goes on without an exemption.
+        boolean known = device != null
+                && passes(slots, new Demand(Kind.DEVICE, key("device", device), Exemption.NONE, false), now) == null;
+        // The failures of a known device count for the other keys too; it only passes them.
+        Exemption exemption = known ? Exemption.FULL : Exemption.NONE;
+        List<Demand> demands = new ArrayList<>(4);
+        demands.add(new Demand(Kind.USER, key("user", user), exemption, false));
+        if (network != null) {
+            demands.add(new Demand(Kind.IP, key("ip", network), exemption, false));
+            String site = ipv6Prefix(clientIp, 56);
+            if (site != null) {
+                Key block = key("ip48", ipv6Prefix(clientIp, 48));
+                demands.add(new Demand(Kind.IP56, key("ip56", site), exemption, isLocked(Kind.IP48, block, now)));
+                // Never rejects; it only counts and decides about strict mode.
+                demands.add(new Demand(Kind.IP48, block, Exemption.FULL, false));
             }
-            slots.add(i.slot());
         }
-        return new Admission(true, new Ticket(slots, userKey, networkKey, null, null, false), Duration.ZERO);
+        for (Demand demand : demands) {
+            Duration retryAfter = passes(slots, demand, now);
+            if (retryAfter != null) {
+                release(slots, now);
+                return new Admission(false, null, retryAfter, false);
+            }
+        }
+        return new Admission(true, new Ticket(slots), Duration.ZERO, known);
     }
+
+    /** Reserves the slot and adds it to the list. Returns null, or the time to wait when the key rejects. */
+    private @Nullable Duration passes(List<Slot> slots, Demand demand, long now) {
+        Reservation r = reserve(demand.kind(), demand.key(), now, demand.exemption(), demand.strict());
+        if (!r.admitted()) {
+            return r.retryAfter();
+        }
+        slots.add(r.slot());
+        return null;
+    }
+
+    private static Admission unlimited() {
+        return new Admission(true, null, Duration.ZERO, false);
+    }
+
+    // ---- current password ---------------------------------------------------------------------------
+
+    /** The check of the current password when a user changes the own password. */
+    public Admission acquirePasswordCheck(long userId) {
+        if (!isEnabled()) {
+            return unlimited();
+        }
+        Reservation r = reserve(Kind.PASSWORD, key("password", Long.toString(userId)), clock.millis(), Exemption.NONE,
+                false);
+        return r.admitted() ? new Admission(true, new Ticket(List.of(r.slot())), Duration.ZERO, false)
+                : new Admission(false, null, r.retryAfter(), false);
+    }
+
+    // ---- form login events --------------------------------------------------------------------------
 
     @EventListener
     public void onAuthenticationSuccess(AuthenticationSuccessEvent event) {
@@ -290,31 +332,31 @@ public class LoginThrottle {
 
     public Admission acquireClient(String clientId, String clientIp, String presentedSecret) {
         if (!isEnabled()) {
-            return new Admission(true, null, Duration.ZERO);
+            return unlimited();
         }
         long now = clock.millis();
         String network = network(clientIp);
         if (network == null) {
             warnOnce(missingIpWarned, "no client IP; client keys fall back to one key per client id");
         }
-        byte[] fingerprint = presentedSecret == null ? null : fingerprint(clientId, presentedSecret);
-        boolean known = fingerprint != null && isKnownFingerprint(clientId, fingerprint);
-        if (known) {
-            // A known secret is a correct secret: no guessing is possible, so no bound and nothing to count.
-            Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.FULL, false);
-            return new Admission(true, new Ticket(List.of(r.slot()), null, null, clientId, fingerprint, true),
-                    Duration.ZERO);
+        String fingerprint = presentedSecret == null ? null : knownSecrets.fingerprint(clientId, presentedSecret);
+        if (fingerprint != null && knownSecrets.isKnown(clientId, fingerprint)) {
+            // Not bounded here by attempts in flight: others could use them up. HashingGate has a bound per client.
+            Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.KNOWN_SECRET, false);
+            return r.admitted()
+                    ? new Admission(true, new Ticket(List.of(r.slot()), clientId, fingerprint, true), Duration.ZERO, true)
+                    : new Admission(false, null, r.retryAfter(), false);
         }
         Key clientIdKey = key("client-id", clientId);
         boolean strict = isLocked(Kind.CLIENT_ID, clientIdKey, now);
         Reservation r = reserve(Kind.CLIENT, clientKey(network, clientId), now, Exemption.NONE, strict);
         if (!r.admitted()) {
-            return new Admission(false, null, r.retryAfter());
+            return new Admission(false, null, r.retryAfter(), false);
         }
         // Counts failures from every source; never rejects (strict mode only tightens the per-source key).
         Reservation all = reserve(Kind.CLIENT_ID, clientIdKey, now, Exemption.FULL, false);
-        return new Admission(true, new Ticket(List.of(r.slot(), all.slot()), null, null, clientId, fingerprint,
-                false), Duration.ZERO);
+        return new Admission(true, new Ticket(List.of(r.slot(), all.slot()), clientId, fingerprint, false),
+                Duration.ZERO, false);
     }
 
     private Key clientKey(String network, String clientId) {
@@ -339,15 +381,10 @@ public class LoginThrottle {
                 logLock(slot.kind(), ticket.clientId, lockedAfter);
             }
         }
-        if (outcome == Outcome.SUCCESS) {
-            if (ticket.userKey != null && ticket.networkKey != null) {
-                rememberKnownGood(ticket.userKey, ticket.networkKey, now);
-            }
-            if (ticket.clientId != null && ticket.fingerprint != null) {
-                rememberFingerprint(ticket.clientId, ticket.fingerprint);
-            }
-        } else if (outcome == Outcome.FAILURE && ticket.fingerprintExempt) {
-            forgetFingerprint(ticket.clientId, ticket.fingerprint);   // the secret was rotated
+        if (outcome == Outcome.SUCCESS && ticket.fingerprint != null) {
+            knownSecrets.remember(ticket.clientId, ticket.fingerprint);
+        } else if (outcome == Outcome.FAILURE && ticket.knownSecret) {
+            knownSecrets.forget(ticket.clientId, ticket.fingerprint);   // the secret was rotated
         }
     }
 
@@ -357,18 +394,6 @@ public class LoginThrottle {
         long now = clock.millis();
         for (Kind kind : Kind.values()) {
             purge(kind, now);
-        }
-        long ttl = properties.getKnownGoodTtl().toMillis();
-        for (Key user : knownGood.keySet()) {
-            knownGood.computeIfPresent(user, (k, networks) -> {
-                Map<Key, Long> kept = new LinkedHashMap<>();
-                networks.forEach((n, t) -> {
-                    if (now - t < ttl) {
-                        kept.put(n, t);
-                    }
-                });
-                return kept.isEmpty() ? null : Map.copyOf(kept);
-            });
         }
         reportRejections();
     }
@@ -395,15 +420,14 @@ public class LoginThrottle {
         }
     }
 
-    /** Forgets every counter, known-good network and fingerprint (tests; a pod restart does the same). */
+    /** Forgets every counter and, in memory, every known client secret (tests). */
     public void clear() {
         counters.values().forEach(Map::clear);
-        knownGood.clear();
-        clientFingerprints.clear();
+        knownSecrets.clear();
     }
 
     int trackedEntries() {
-        return counters.values().stream().mapToInt(Map::size).sum() + knownGood.size();
+        return counters.values().stream().mapToInt(Map::size).sum();
     }
 
     Counter peek(String kind, String value) {
@@ -442,6 +466,10 @@ public class LoginThrottle {
         return switch (kind) {
             case USER -> properties.getUser();
             case IP -> properties.getIp();
+            case IP56 -> properties.getPrefix56();
+            case IP48 -> properties.getPrefix48();
+            case DEVICE -> properties.getDevice();
+            case PASSWORD -> properties.getPasswordChange();
             case CLIENT -> properties.getClient();
             case CLIENT_ID -> properties.getClientId();
         };
@@ -457,19 +485,15 @@ public class LoginThrottle {
             return null;
         }
         if (c.lockedUntil() != 0 && c.lockedUntil() <= now) {
-            return new Counter(0, c.inFlight(), now, 0);
+            return new Counter(0, c.inFlight(), now, 0, 0);
         }
         if (c.lockedUntil() == 0 && now - c.windowStart() >= limits.getWindow().toMillis()) {
-            return new Counter(0, c.inFlight(), now, 0);
+            return new Counter(0, c.inFlight(), now, 0, 0);
         }
         return c;
     }
 
-    private Reservation reserve(Kind kind, Key key, long now, Exemption exemption) {
-        return reserve(kind, key, now, exemption, false);
-    }
-
-    /** @param strict client strict mode: one attempt at a time, and rejected after one failure in the window */
+    /** @param strict strict mode: one attempt at a time, and rejected after one failure in the window */
     private Reservation reserve(Kind kind, Key key, long now, Exemption exemption, boolean strict) {
         ConcurrentHashMap<Key, Counter> map = counters.get(kind);
         Key effective = key;
@@ -487,7 +511,7 @@ public class LoginThrottle {
         map.compute(slotKey, (k, old) -> {
             Counter c = normalize(old, limits, now);
             if (c == null) {
-                c = new Counter(0, 0, now, 0);
+                c = new Counter(0, 0, now, 0, 0);
             }
             int max = limits.getMaxFailures();
             // Overflow keys are shared, so they never lock: a short window and the in-flight bound reject fast.
@@ -496,22 +520,23 @@ public class LoginThrottle {
             boolean full = c.failures() + c.inFlight() >= (strict && !overflowSlot ? 1 : max);
             boolean reject = switch (exemption) {
                 case NONE -> locked || full;
-                case LOCK -> c.inFlight() >= max;
+                case KNOWN_SECRET -> !overflowSlot && c.rejections() >= properties.getMaxRejectionsPerLock();
                 case FULL -> false;
             };
             if (reject) {
-                boolean lockedReject = locked && exemption == Exemption.NONE;
-                (lockedReject ? rejectedLocked : overflowSlot ? rejectedOverflow
+                (locked ? rejectedLocked : overflowSlot ? rejectedOverflow
                         : strict ? rejectedStrict : rejectedInFlight).get(kind).incrementAndGet();
-                Duration retry = lockedReject ? Duration.ofMillis(c.lockedUntil() - now)
+                Duration retry = locked ? Duration.ofMillis(c.lockedUntil() - now)
                         : c.failures() > 0
                         ? Duration.ofMillis(Math.max(1000, c.windowStart() + limits.getWindow().toMillis() - now))
                         : Duration.ofSeconds(1);
                 out[0] = new Reservation(false, null, locked, retry);
-                return c.idleAt(now) ? null : c;
+                return c.idleAt(now) ? null : new Counter(c.failures(), c.inFlight(), c.windowStart(),
+                        c.lockedUntil(), c.rejections() + 1);
             }
             out[0] = new Reservation(true, new Slot(kind, slotKey, overflowSlot), locked, Duration.ZERO);
-            return new Counter(c.failures(), c.inFlight() + 1, c.windowStart(), overflowSlot ? 0 : c.lockedUntil());
+            return new Counter(c.failures(), c.inFlight() + 1, c.windowStart(),
+                    overflowSlot ? 0 : c.lockedUntil(), c.rejections());
         });
         return out[0];
     }
@@ -541,15 +566,14 @@ public class LoginThrottle {
                     lockedUntil = now + limits.getLockDuration().toMillis();
                     lockedAfter[0] = failures;
                 }
-            } else if (outcome == Outcome.SUCCESS && slot.kind() != Kind.IP && slot.kind() != Kind.CLIENT_ID
-                    && !slot.overflow()) {
+            } else if (outcome == Outcome.SUCCESS && !slot.kind().shared && !slot.overflow()) {
                 // A success proves the credential: reset the count, but an active lock stays, so a
                 // legitimate login never hands an attacker a fresh budget. An overflow key is shared, so
                 // one user's success proves nothing about the others and never resets it.
                 failures = 0;
                 windowStart = now;
             }
-            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil);
+            Counter next = new Counter(failures, inFlight, windowStart, lockedUntil, c.rejections());
             return next.idleAt(now) ? null : next;
         });
         return lockedAfter[0];
@@ -564,6 +588,9 @@ public class LoginThrottle {
         } else if (kind == Kind.CLIENT_ID) {
             log.warn("Login throttle: client '{}' in strict mode for {} s after {} failed attempts from all sources "
                     + "(one attempt at a time per source, rejected after one failure)", sanitize(clientId), seconds, failures);
+        } else if (kind == Kind.IP48) {
+            log.warn("Login throttle: {} in strict mode for {} s after {} failed attempts "
+                    + "(one failed attempt per /56)", kind.label, seconds, failures);
         } else {
             log.warn("Login throttle: {} locked for {} s after {} failed attempts", kind.label, seconds, failures);
         }
@@ -636,75 +663,6 @@ public class LoginThrottle {
         return victim;
     }
 
-    private boolean isKnownGood(Key user, Key network, long now) {
-        Map<Key, Long> networks = knownGood.get(user);
-        Long since = networks == null ? null : networks.get(network);
-        return since != null && now - since < properties.getKnownGoodTtl().toMillis();
-    }
-
-    /**
-     * Per username, the {@value #KNOWN_GOOD_NETWORKS_PER_USER} most recent networks; one account's logins
-     * can therefore never push another username's networks out. Only a new username can evict another
-     * username's list, and only when {@value #MAX_KNOWN_GOOD_USERS} usernames have successful logins.
-     */
-    private void rememberKnownGood(Key user, Key network, long now) {
-        if (!knownGood.containsKey(user) && knownGood.size() >= MAX_KNOWN_GOOD_USERS) {
-            knownGood.entrySet().stream()
-                    .min((a, b) -> Long.compare(newest(a.getValue()), newest(b.getValue())))
-                    .ifPresent(oldest -> knownGood.remove(oldest.getKey(), oldest.getValue()));
-        }
-        knownGood.compute(user, (k, networks) -> {
-            LinkedHashMap<Key, Long> next = new LinkedHashMap<>();
-            next.put(network, now);
-            if (networks != null) {
-                networks.entrySet().stream()
-                        .filter(e -> !e.getKey().equals(network))
-                        .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
-                        .limit(KNOWN_GOOD_NETWORKS_PER_USER - 1L)
-                        .forEach(e -> next.put(e.getKey(), e.getValue()));
-            }
-            return Map.copyOf(next);
-        });
-    }
-
-    private static long newest(Map<Key, Long> networks) {
-        return networks.values().stream().mapToLong(Long::longValue).max().orElse(Long.MIN_VALUE);
-    }
-
-    private byte[] fingerprint(String clientId, String secret) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(fingerprintKey, "HmacSHA256"));
-            return mac.doFinal((clientId + "\n" + secret).getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("HmacSHA256 unavailable", e);
-        }
-    }
-
-    private boolean isKnownFingerprint(String clientId, byte[] fingerprint) {
-        List<byte[]> known = clientFingerprints.get(clientId);
-        return known != null && known.stream().anyMatch(f -> MessageDigest.isEqual(f, fingerprint));
-    }
-
-    private void rememberFingerprint(String clientId, byte[] fingerprint) {
-        clientFingerprints.compute(clientId, (id, known) -> {
-            List<byte[]> next = new ArrayList<>(FINGERPRINTS_PER_CLIENT);
-            next.add(fingerprint);
-            if (known != null) {
-                known.stream().filter(f -> !MessageDigest.isEqual(f, fingerprint))
-                        .limit(FINGERPRINTS_PER_CLIENT - 1L).forEach(next::add);
-            }
-            return List.copyOf(next);
-        });
-    }
-
-    private void forgetFingerprint(String clientId, byte[] fingerprint) {
-        clientFingerprints.computeIfPresent(clientId, (id, known) -> {
-            List<byte[]> next = known.stream().filter(f -> !MessageDigest.isEqual(f, fingerprint)).toList();
-            return next.isEmpty() ? null : next;
-        });
-    }
-
     Key key(String kind, String value) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -722,18 +680,24 @@ public class LoginThrottle {
         if (ip == null || ip.isBlank()) {
             return null;
         }
+        String prefix = ipv6Prefix(ip, 64);
+        return prefix == null ? ip : prefix;
+    }
+
+    /** @return the network of an IPv6 address; null for anything else */
+    private static @Nullable String ipv6Prefix(String ip, int bits) {
         if (ip.indexOf(':') < 0) {
-            return ip;
+            return null;
         }
         try {
             byte[] bytes = InetAddress.ofLiteral(ip).getAddress();
             if (bytes.length != 16) {
-                return ip;
+                return null;
             }
-            Arrays.fill(bytes, 8, 16, (byte) 0);
-            return InetAddress.getByAddress(bytes).getHostAddress() + "/64";
+            Arrays.fill(bytes, bits / 8, 16, (byte) 0);
+            return InetAddress.getByAddress(bytes).getHostAddress() + "/" + bits;
         } catch (IllegalArgumentException | java.net.UnknownHostException e) {
-            return ip;
+            return null;
         }
     }
 }

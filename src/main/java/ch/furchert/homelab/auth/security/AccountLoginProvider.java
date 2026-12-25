@@ -1,5 +1,6 @@
 package ch.furchert.homelab.auth.security;
 
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -21,6 +22,9 @@ import java.time.Instant;
  * the password factor has its time and waits for a change that is not committed yet. A later change has a later
  * {@code signInValidFrom} than the factor, so {@link AccountSignIn} refuses the session.
  * <p>
+ * It also stores the re-encoded hash itself, because the framework's way would fail a correct login when the
+ * {@link HashingGate} has no permit for the second hash.
+ * <p>
  * The only {@code AuthenticationProvider} bean: Spring Security uses it for the global authentication manager.
  */
 @Component
@@ -28,19 +32,21 @@ import java.time.Instant;
 public class AccountLoginProvider extends DaoAuthenticationProvider {
 
     private final UserRepository users;
+    private final CustomUserDetailsService hashes;
 
     public AccountLoginProvider(CustomUserDetailsService userDetailsService, PasswordEncoder passwordEncoder,
                                 UserRepository users) {
         super(userDetailsService);
         setPasswordEncoder(passwordEncoder);
-        setUserDetailsPasswordService(userDetailsService);
         this.users = users;
+        this.hashes = userDetailsService;
     }
 
     @Override
     protected Authentication createSuccessAuthentication(Object principal, Authentication authentication,
                                                          UserDetails user) {
         Instant validFrom = ((AccountUserDetails) user).getSignInValidFrom();
+        reEncodeOutdatedHash(user, String.valueOf(authentication.getCredentials()));
         Authentication signIn = super.createSuccessAuthentication(
                 User.withUserDetails(user).build(), authentication, user);
         if (!isUnchanged(user.getUsername(), validFrom)) {
@@ -53,6 +59,17 @@ public class AccountLoginProvider extends DaoAuthenticationProvider {
             throw badCredentials();
         }
         return signIn;
+    }
+
+    private void reEncodeOutdatedHash(UserDetails user, String password) {
+        if (!getPasswordEncoder().upgradeEncoding(user.getPassword())) {
+            return;
+        }
+        try {
+            hashes.updatePassword(user, getPasswordEncoder().encode(password));
+        } catch (TooManyRequestsException e) {
+            log.info("outdated password hash kept until the next login: too many hashes are waiting");
+        }
     }
 
     private boolean isUnchanged(String username, Instant validFrom) {

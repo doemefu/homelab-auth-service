@@ -37,6 +37,11 @@ public final class PasswordEncoders {
         return encoder;
     }
 
+    /** User passwords: a check always takes the work of the configured cost ({@link EvenCostPasswordEncoder}). */
+    static PasswordEncoder userPasswords(int bcryptStrength) {
+        return new EvenCostPasswordEncoder(delegating(bcryptStrength), bcryptStrength);
+    }
+
     /** OAuth client secrets: bcrypt cost {@value #CLIENT_SECRET_BCRYPT_STRENGTH}. */
     public static PasswordEncoder clientSecrets() {
         return delegating(CLIENT_SECRET_BCRYPT_STRENGTH);

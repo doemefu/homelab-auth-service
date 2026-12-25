@@ -1,11 +1,14 @@
 package ch.furchert.homelab.auth.service;
 
 import ch.furchert.homelab.auth.config.ClientSecretEncoder;
+import ch.furchert.homelab.auth.config.HashingGateProperties;
 import ch.furchert.homelab.auth.config.OidcClientProperties;
 import ch.furchert.homelab.auth.dto.DeviceClientCreatedResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.security.ApiCaller;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownClientSecrets;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -41,6 +44,8 @@ class DeviceClientServiceTest {
     ReservedClientIds reservedClientIds;
     @Mock
     ApiCaller apiCaller;
+    @Mock
+    KnownClientSecrets knownClientSecrets;
 
     private OidcClientProperties properties;
 
@@ -54,7 +59,8 @@ class DeviceClientServiceTest {
         properties.getDeviceClients().setAllowedScopes(List.of("mqtt:pub", "mqtt:sub"));
         service = new DeviceClientService(registeredClientRepository, jdbcTemplate, new ClientSecretEncoder(passwordEncoder),
                 clientKindLookup, properties, reservedClientIds,
-                TransactionOperations.withoutTransaction(), apiCaller);
+                TransactionOperations.withoutTransaction(), apiCaller, new HashingGate(new HashingGateProperties()),
+                knownClientSecrets);
     }
 
     @Test

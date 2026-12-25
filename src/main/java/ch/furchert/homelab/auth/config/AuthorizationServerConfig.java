@@ -7,6 +7,7 @@ import ch.furchert.homelab.auth.security.BoundedAuthorizationService;
 import ch.furchert.homelab.auth.security.ClientAuthenticationErrorHandler;
 import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
 import ch.furchert.homelab.auth.security.ClientUserAllowlist;
+import ch.furchert.homelab.auth.security.HashingGate;
 import ch.furchert.homelab.auth.security.IdTokenRejectingValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.OidcUserInfoMapper;
@@ -101,6 +102,7 @@ public class AuthorizationServerConfig {
     @Bean
     @Order(1)
     public SecurityFilterChain authorizationServerSecurityFilterChain(HttpSecurity http, LoginThrottle loginThrottle,
+                                                                      HashingGate hashingGate,
                                                                       RegisteredClientRepository registeredClientRepository,
                                                                       ClientSecretEncoder clientSecretEncoder,
                                                                       PasskeyRequirement passkeyRequirement) {
@@ -119,7 +121,7 @@ public class AuthorizationServerConfig {
                                         // SAS re-encodes a secret whose cost is below the encoder's.
                                         secret.setPasswordEncoder(clientSecretEncoder.encoder());
                                         return new ThrottlingClientSecretAuthenticationProvider(
-                                                secret, loginThrottle, registeredClientRepository);
+                                                secret, loginThrottle, hashingGate, registeredClientRepository);
                                     });
                                     // Fail start-up rather than run without the client throttle.
                                     Assert.state(providers.stream().anyMatch(

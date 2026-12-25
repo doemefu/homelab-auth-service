@@ -3,6 +3,9 @@ package ch.furchert.homelab.auth.config;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.security.ApiAccountValidator;
 import ch.furchert.homelab.auth.security.ApiAudienceValidator;
+import ch.furchert.homelab.auth.security.GatedPasswordEncoder;
+import ch.furchert.homelab.auth.security.HashingGate;
+import ch.furchert.homelab.auth.security.KnownDevices;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.LoginThrottleFilter;
 import ch.furchert.homelab.auth.security.SignInRequestCache;
@@ -25,9 +28,12 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtGra
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.access.AccessDeniedHandlerImpl;
+import org.springframework.security.web.authentication.AuthenticationSuccessHandler;
+import org.springframework.security.web.authentication.SavedRequestAwareAuthenticationSuccessHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.header.writers.ContentSecurityPolicyHeaderWriter;
 import org.springframework.security.web.header.writers.DelegatingRequestMatcherHeaderWriter;
+import org.springframework.security.web.savedrequest.RequestCache;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.session.HttpSessionEventPublisher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
@@ -113,7 +119,9 @@ public class SecurityConfig {
      */
     @Bean
     @Order(3)
-    public SecurityFilterChain loginSecurityFilterChain(HttpSecurity http, LoginThrottle loginThrottle) {
+    public SecurityFilterChain loginSecurityFilterChain(HttpSecurity http, LoginThrottle loginThrottle,
+                                                        KnownDevices knownDevices, HashingGate hashingGate,
+                                                        RequestCache requestCache) {
         http
                 .securityMatcher(LOGIN_URL, "/actuator/**", "/swagger-ui.html", "/swagger-ui/**", "/api-docs", "/api-docs/**")
                 .authorizeHttpRequests(auth -> auth
@@ -123,7 +131,7 @@ public class SecurityConfig {
                 )
                 .formLogin(form -> form
                         .loginPage(LOGIN_URL)
-                        .defaultSuccessUrl(LOGIN_URL + "?signed-in")
+                        .successHandler(rememberDeviceAndContinue(knownDevices, requestCache))
                         .failureHandler((request, response, failure) -> response.sendRedirect(LOGIN_URL + "?error"))
                         .permitAll()
                 )
@@ -131,7 +139,7 @@ public class SecurityConfig {
                 .sessionManagement(session -> session
                         .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
                 )
-                .addFilterBefore(new LoginThrottleFilter(loginThrottle, LOGIN_URL),
+                .addFilterBefore(new LoginThrottleFilter(loginThrottle, knownDevices, hashingGate, LOGIN_URL),
                         UsernamePasswordAuthenticationFilter.class)
                 // CSP for the login page only (every method), not for actuator or Swagger in this chain.
                 .headers(headers -> headers.addHeaderWriter(new DelegatingRequestMatcherHeaderWriter(
@@ -139,6 +147,18 @@ public class SecurityConfig {
                         new ContentSecurityPolicyHeaderWriter(LOGIN_PAGE_CSP))));
 
         return http.build();
+    }
+
+    /** The framework's default handler; before it redirects, the browser becomes a known device of the user. */
+    private static AuthenticationSuccessHandler rememberDeviceAndContinue(KnownDevices knownDevices,
+                                                                          RequestCache requestCache) {
+        SavedRequestAwareAuthenticationSuccessHandler next = new SavedRequestAwareAuthenticationSuccessHandler();
+        next.setDefaultTargetUrl(LOGIN_URL + "?signed-in");
+        next.setRequestCache(requestCache);
+        return (request, response, user) -> {
+            knownDevices.remember(response, user.getName());
+            next.onAuthenticationSuccess(request, response, user);
+        };
     }
 
     /** On {@code POST /login} only a missing or outdated CSRF token is refused, that is a form whose session has ended. */
@@ -190,13 +210,15 @@ public class SecurityConfig {
     /**
      * User passwords: {@code {bcrypt}} at {@code app.password.bcrypt-strength} (default 12). The only
      * {@link PasswordEncoder} bean, used by the global login provider and {@code UserService}; client secrets
-     * use {@link #clientSecretEncoder()} (see {@link PasswordEncoders}).
+     * use {@link #clientSecretEncoder} (see {@link PasswordEncoders}). Every hash passes the {@link HashingGate}.
      */
     @Bean
-    public PasswordEncoder passwordEncoder(@Value("${app.password.bcrypt-strength:12}") int bcryptStrength) {
+    public PasswordEncoder passwordEncoder(@Value("${app.password.bcrypt-strength:12}") int bcryptStrength,
+                                           HashingGate hashingGate) {
         Assert.isTrue(bcryptStrength >= 10 && bcryptStrength <= 16,
                 "app.password.bcrypt-strength must be between 10 and 16");
-        return PasswordEncoders.delegating(bcryptStrength);
+        return new GatedPasswordEncoder(PasswordEncoders.userPasswords(bcryptStrength), hashingGate,
+                HashingGate.Lane.LOGIN);
     }
 
     /** Tells the authorization server's session registry which sessions have ended; without it their entries stay. */
@@ -207,8 +229,9 @@ public class SecurityConfig {
 
     /** OAuth client secrets: bcrypt cost 10, for the authorization server and device clients. */
     @Bean
-    public ClientSecretEncoder clientSecretEncoder() {
-        return new ClientSecretEncoder(PasswordEncoders.clientSecrets());
+    public ClientSecretEncoder clientSecretEncoder(HashingGate hashingGate) {
+        return new ClientSecretEncoder(new GatedPasswordEncoder(PasswordEncoders.clientSecrets(), hashingGate,
+                HashingGate.Lane.UNKNOWN_CLIENT));
     }
 
     /**

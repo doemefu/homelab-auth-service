@@ -1,5 +1,6 @@
 package ch.furchert.homelab.auth.security;
 
+import ch.furchert.homelab.auth.exception.TooManyRequestsException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
@@ -37,7 +38,7 @@ public class ClientAuthenticationErrorHandler implements AuthenticationFailureHa
         if (exception instanceof ThrottlingClientSecretAuthenticationProvider.ThrottledException throttled) {
             httpResponse.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
             httpResponse.getHeaders().set(HttpHeaders.RETRY_AFTER,
-                    Long.toString(Math.max(1, (throttled.getRetryAfter().toMillis() + 999) / 1000)));
+                    Long.toString(TooManyRequestsException.headerValue(throttled.getRetryAfter())));
             httpResponse.getHeaders().setCacheControl("no-store");
             errorConverter.write(throttled.getError(), null, httpResponse);
             return;
