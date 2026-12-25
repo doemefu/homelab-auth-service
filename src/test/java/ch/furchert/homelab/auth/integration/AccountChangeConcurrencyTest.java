@@ -1,6 +1,7 @@
 package ch.furchert.homelab.auth.integration;
 
 import ch.furchert.homelab.auth.AbstractIntegrationTest;
+import ch.furchert.homelab.auth.config.LoginThrottleProperties;
 import ch.furchert.homelab.auth.dto.ResetPasswordRequest;
 import ch.furchert.homelab.auth.dto.UpdateUserRequest;
 import ch.furchert.homelab.auth.entity.Role;
@@ -8,6 +9,7 @@ import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.exception.InvalidInputException;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.service.UserService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,10 +19,14 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpSession;
+import org.springframework.security.authentication.event.AbstractAuthenticationFailureEvent;
+import org.springframework.security.authentication.event.AuthenticationSuccessEvent;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.context.event.ApplicationEvents;
+import org.springframework.test.context.event.RecordApplicationEvents;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -46,6 +52,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
  * request runs: bcrypt is the longest step of a login and of a password change.
  */
 @ExtendWith(OutputCaptureExtension.class)
+@RecordApplicationEvents
 class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
 
     private static final String PASSWORD = "the-first-password-1";
@@ -62,6 +69,12 @@ class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
     JdbcTemplate jdbc;
     @Autowired
     TransactionTemplate transactions;
+    @Autowired
+    LoginThrottle throttle;
+    @Autowired
+    LoginThrottleProperties throttleProperties;
+    @Autowired
+    ApplicationEvents events;
     @MockitoSpyBean
     PasswordEncoder passwordEncoder;
 
@@ -208,6 +221,26 @@ class AccountChangeConcurrencyTest extends AbstractIntegrationTest {
     void aLoginIsRefusedWhenTheAccountChangesDuringThePasswordCheck() throws Exception {
         onceAfterChecking(PASSWORD, this::adminResets);
         assertRefused(login());
+    }
+
+    /** The password was right, but for the event listeners it is one failed login. */
+    @Test
+    void aLoginRefusedAfterThePasswordCheckIsOneFailure() throws Exception {
+        LoginThrottleProperties.Limits limits = throttleProperties.getUser();
+        throttleProperties.setUser(new LoginThrottleProperties.Limits(2, Duration.ofMinutes(15), Duration.ofMinutes(5)));
+        try {
+            onceAfterChecking(PASSWORD, this::adminResets);
+            assertRefused(login());
+            assertThat(events.stream(AbstractAuthenticationFailureEvent.class)).hasSize(1);
+            assertThat(events.stream(AuthenticationSuccessEvent.class)).isEmpty();
+
+            // Counted once: the limit of 2 is reached with the next failure, not before.
+            assertRefused(login());
+            assertThat(login().getResponse().getRedirectedUrl()).isEqualTo("/login?throttled");
+        } finally {
+            throttleProperties.setUser(limits);
+            throttle.clear();
+        }
     }
 
     @Test

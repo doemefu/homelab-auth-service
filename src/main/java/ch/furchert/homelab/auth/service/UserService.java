@@ -11,6 +11,7 @@ import ch.furchert.homelab.auth.exception.InvalidInputException;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -40,9 +41,11 @@ public class UserService {
     private final ReservedClientIds reservedClientIds;
     private final PasswordPolicy passwordPolicy;
     private final TransactionOperations transactions;
+    private final ApiCaller apiCaller;
 
     @Transactional
     public UserResponse createUser(CreateUserRequest request) {
+        apiCaller.check();
         reservedClientIds.lockIdentityNamespace();
         if (reservedClientIds.isReserved(request.username())) {
             throw usernameReserved();
@@ -64,8 +67,10 @@ public class UserService {
         user.setPasswordHash(passwordEncoder.encode(request.password()));
         user.setRole(role);
         // An earlier holder of this username may still have a login session. Whole seconds, like the iat of a token,
-        // so that a token issued in the same second is accepted by the admin API.
+        // so that a token issued in the same second is accepted by the admin API. Limit: a session from the very
+        // second of the creation counts as one of the new user; stored authorizations are deleted in any case.
         user.setSignInValidFrom(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+        revokeAuthorizations(request.username());
 
         return UserResponse.from(userRepository.save(user));
     }
@@ -87,7 +92,7 @@ public class UserService {
 
     @Transactional
     public UserResponse updateUser(Long id, UpdateUserRequest request) {
-        User user = lockById(id);
+        User user = checkCallerAndLock(id);
         boolean signInAgain = false;
 
         if (request.username() != null && !request.username().equals(user.getUsername())) {
@@ -102,6 +107,8 @@ public class UserService {
             // oauth2_authorization rows are keyed by principal_name — any refresh tokens
             // issued under the old name would otherwise remain usable after the rename.
             revokeAuthorizations(user.getUsername());
+            // Rows an earlier holder of the new name may have left (for example written back by a refresh).
+            revokeAuthorizations(request.username());
             user.setUsername(request.username());
             signInAgain = true;
         }
@@ -139,7 +146,7 @@ public class UserService {
 
     @Transactional
     public void deleteUser(Long id) {
-        User user = lockById(id);
+        User user = checkCallerAndLock(id);
         // Same revocation as a password reset: the deleted user's refresh tokens and consents go too.
         revokeAuthorizations(user.getUsername());
         userRepository.deleteById(id);
@@ -187,7 +194,7 @@ public class UserService {
      */
     private Optional<User> storePassword(Long id, String newHash, User checked) {
         return transactions.execute(status -> {
-            User user = lockById(id);
+            User user = checked == null ? checkCallerAndLock(id) : lockById(id);
             if (checked != null) {
                 if (!user.getUsername().equals(checked.getUsername())) {
                     throw notFound(id);
@@ -242,6 +249,11 @@ public class UserService {
     private User findById(Long id) {
         return userRepository.findById(id)
                 .orElseThrow(() -> notFound(id));
+    }
+
+    /** The administrator's own row and the user to change, locked in a fixed order ({@link ApiCaller}). */
+    private User checkCallerAndLock(Long id) {
+        return apiCaller.checkAndLock(id).orElseThrow(() -> notFound(id));
     }
 
     private User lockById(Long id) {

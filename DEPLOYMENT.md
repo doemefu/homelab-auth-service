@@ -681,16 +681,22 @@ it creates a user, on a password reset, and when the username, role or status ch
 admin API tokens are refused (`INTERFACES.md` §1 "When a New Sign-In Is Required"). Rows from before V14 have the epoch,
 so their sessions and grants stay valid until the first change.
 
-- **Changes with SQL do not set it.** Prefer the API. To require a new sign-in from one user without another change:
+- **Changes with SQL do not set it.** Prefer the API. After inserting or renaming a user with SQL, run this block for
+  the new name, because an earlier holder of the name may still be signed in. Run it as well to require a new sign-in
+  from one user without another change. It also deletes the user's stored authorizations: introspection reports a stored
+  access token as active until it expires.
 ```bash
 kubectl -n apps exec -i postgresql-0 -c postgresql -- psql -U postgres -d homelabdb -v ON_ERROR_STOP=1 -v name='<username>' <<'SQL'
+BEGIN;
 UPDATE users SET sign_in_valid_from = now() WHERE username = :'name';
+DELETE FROM oauth2_authorization WHERE principal_name = :'name';
+COMMIT;
 SQL
-# expected: UPDATE 1
+# expected: UPDATE 1, then DELETE with the number of stored authorizations (0 is fine)
 ```
 - **`login refused: sign_in_valid_from of the account is in the future`** in the log: the clock was ahead when the
   account was changed, or it is behind now. Check the node time (`timedatectl` on the node of the pod); then run the
-  statement above, or wait until that moment has passed.
+  block above, or wait until that moment has passed.
 - **Rollback:** an older image runs on the V14 schema. It neither reads nor sets the column, so repeat a change that has
   to end existing sign-ins after the return to the newer image. Keep the migration file when the change is reverted.
 

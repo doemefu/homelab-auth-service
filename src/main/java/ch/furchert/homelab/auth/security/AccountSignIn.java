@@ -43,7 +43,12 @@ public class AccountSignIn {
                 ? user.getRole() : Role.USER;
     }
 
-    /** When the password was confirmed; survives the storage of the authorization, a refresh and a passkey step-up. */
+    /**
+     * When the password was confirmed; a refresh and a passkey step-up keep it. The storage of the authorization
+     * writes it as a decimal number and reads it back less than one microsecond off, which does not matter here: a
+     * login and a change of the same account wait for each other's row lock ({@link AccountLoginProvider}), so their
+     * times are at least one database round trip apart.
+     */
     static Optional<Instant> passwordConfirmedAt(Authentication signIn) {
         return signIn.getAuthorities().stream()
                 .filter(a -> FactorGrantedAuthority.PASSWORD_AUTHORITY.equals(a.getAuthority()))

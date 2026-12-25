@@ -5,6 +5,7 @@ import ch.furchert.homelab.auth.config.OidcClientProperties;
 import ch.furchert.homelab.auth.dto.DeviceClientCreatedResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -37,6 +38,8 @@ class DeviceClientServiceTest {
     ClientKindLookup clientKindLookup;
     @Mock
     ReservedClientIds reservedClientIds;
+    @Mock
+    ApiCaller apiCaller;
 
     private OidcClientProperties properties;
 
@@ -49,7 +52,7 @@ class DeviceClientServiceTest {
         properties.getDeviceClients().setAccessTokenTtlSeconds(3600);
         properties.getDeviceClients().setAllowedScopes(List.of("mqtt:pub", "mqtt:sub"));
         service = new DeviceClientService(registeredClientRepository, jdbcTemplate, new ClientSecretEncoder(passwordEncoder),
-                clientKindLookup, properties, reservedClientIds);
+                clientKindLookup, properties, reservedClientIds, apiCaller);
     }
 
     @Test

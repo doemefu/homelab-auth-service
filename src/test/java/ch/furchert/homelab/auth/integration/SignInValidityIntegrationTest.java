@@ -10,6 +10,7 @@ import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.service.UserService;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
+import org.assertj.core.data.TemporalUnitOffset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.security.Principal;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 
@@ -44,6 +46,7 @@ import static ch.furchert.homelab.auth.integration.AuthCodeFlow.CLUB_SCOPE;
 import static ch.furchert.homelab.auth.integration.AuthCodeFlow.CLUB_SECRET;
 import static ch.furchert.homelab.auth.integration.AuthCodeFlow.HUB_CALLBACK;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -66,6 +69,9 @@ class SignInValidityIntegrationTest extends AbstractIntegrationTest {
             "https://furchert.test.local/api/auth/callback/furchert-ch", "openid profile email", null);
     private static final AuthCodeFlow.Req CLUB_REQUEST =
             new AuthCodeFlow.Req(CLUB, HUB_CALLBACK, CLUB_SCOPE, CLUB_RESOURCE);
+
+    /** The stored authorization holds the time as a decimal number that is read back as a double. */
+    private static final TemporalUnitOffset STORAGE_PRECISION = within(1, ChronoUnit.MICROS);
 
     enum Change { RESET, DEACTIVATE, DEACTIVATE_AND_REACTIVATE, DELETE, RENAME, DELETE_AND_REUSE, RENAME_AND_REUSE, ROLE }
 
@@ -312,18 +318,97 @@ class SignInValidityIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void theTimeOfThePasswordSurvivesStorageAndRefresh() throws Exception {
+    void theTimeOfThePasswordIsKeptByStorageAndRefresh() throws Exception {
         AuthCodeFlow.Pkce p = AuthCodeFlow.pkce();
         Exchanged first = exchange(flow.authorizeAs(FC_REQUEST, username, PASSWORD, p), p);
         Authentication session = PasskeyFlow.authentication(
                 (MockHttpSession) first.authorized().getRequest().getSession());
-        String refreshToken = first.body().get("refresh_token").asString();
-        Instant signedIn = passwordAt(session);
         assertThat(session.getPrincipal().getClass()).isEqualTo(User.class);
+        String refreshToken = first.body().get("refresh_token").asString();
+        assertThat(passwordAt(storedPrincipal(refreshToken))).isCloseTo(passwordAt(session), STORAGE_PRECISION);
 
-        assertThat(passwordAt(storedPrincipal(refreshToken))).isEqualTo(signedIn);
+        // The clock of the production system has nanoseconds, this one perhaps not.
+        Instant signedIn = Instant.parse("2026-12-25T14:20:28.273329177Z");
+        storePrincipal(refreshToken, session.toBuilder().authorities(authorities -> {
+            authorities.removeIf(FactorGrantedAuthority.class::isInstance);
+            authorities.add(FactorGrantedAuthority.withAuthority(FactorGrantedAuthority.PASSWORD_AUTHORITY)
+                    .issuedAt(signedIn).build());
+        }).build());
+        Instant stored = passwordAt(storedPrincipal(refreshToken));
+        assertThat(stored).isCloseTo(signedIn, STORAGE_PRECISION);
+
+        // Every refresh reads and writes it again; the difference does not grow.
+        for (int i = 0; i < 3; i++) {
+            flow.refreshBasic(FC, FC_SECRET, refreshToken, null).andExpect(status().isOk());
+            assertThat(passwordAt(storedPrincipal(refreshToken))).isEqualTo(stored);
+        }
+    }
+
+    /** Stored by a version that did not record the password factor yet. */
+    @Test
+    void anAuthorizationWithoutThePasswordFactorRefreshesUntilTheFirstChange() throws Exception {
+        AuthCodeFlow.Pkce p = AuthCodeFlow.pkce();
+        String refreshToken = exchange(flow.authorizeAs(FC_REQUEST, username, PASSWORD, p), p).body()
+                .get("refresh_token").asString();
+        storePrincipal(refreshToken, storedPrincipal(refreshToken).toBuilder()
+                .authorities(authorities -> authorities.removeIf(FactorGrantedAuthority.class::isInstance)).build());
+        assertThat(storedPrincipal(refreshToken).getAuthorities()).noneMatch(FactorGrantedAuthority.class::isInstance);
+
         flow.refreshBasic(FC, FC_SECRET, refreshToken, null).andExpect(status().isOk());
-        assertThat(passwordAt(storedPrincipal(refreshToken))).isEqualTo(signedIn);
+
+        OAuth2Authorization grant = authorizationService.findByToken(refreshToken, OAuth2TokenType.REFRESH_TOKEN);
+        apply(Change.RESET);
+        authorizationService.save(grant);
+        flow.refreshBasic(FC, FC_SECRET, refreshToken, null)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("invalid_grant"));
+    }
+
+    @Test
+    void anExistingLoginSessionLeadsToTheLoginPageOnTheApiDocumentationToo() throws Exception {
+        MockHttpSession session = (MockHttpSession) flow.authorizeAs(FC_REQUEST, username, PASSWORD, AuthCodeFlow.pkce())
+                .getRequest().getSession();
+        mockMvc.perform(get("/api-docs").session(session)).andExpect(status().isOk());
+
+        apply(Change.ROLE);
+
+        assertLedToLogin(mockMvc.perform(get("/api-docs").session(session).accept(MediaType.TEXT_HTML)).andReturn(), session);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Change.class, names = {"DELETE_AND_REUSE", "RENAME_AND_REUSE"})
+    void aNewHolderOfTheNameStartsWithoutStoredAuthorizationsAndConsents(Change change) throws Exception {
+        apply(change == Change.DELETE_AND_REUSE ? Change.DELETE : Change.RENAME);
+        String other = "si-" + UUID.randomUUID();
+        flow.createUser(other, PASSWORD, Role.USER);
+        for (String table : List.of("oauth2_authorization", "oauth2_authorization_consent")) {
+            assertThat(rows(table)).isZero();
+        }
+        // Left behind under the free name.
+        jdbc.update("INSERT INTO oauth2_authorization (id, registered_client_id, principal_name, authorization_grant_type) "
+                + "SELECT ?, id, ?, 'authorization_code' FROM oauth2_registered_client WHERE client_id = ?",
+                UUID.randomUUID().toString(), username, FC);
+        jdbc.update("INSERT INTO oauth2_authorization_consent (registered_client_id, principal_name, authorities) "
+                + "SELECT id, ?, 'SCOPE_openid' FROM oauth2_registered_client WHERE client_id = ?", username, FC);
+
+        if (change == Change.DELETE_AND_REUSE) {
+            userService.createUser(new CreateUserRequest(username, "new" + username + "@test.local", NEW_PASSWORD, null));
+        } else {
+            userService.updateUser(userRepository.findByUsername(other).orElseThrow().getId(),
+                    new UpdateUserRequest(username, null, null, null));
+        }
+
+        for (String table : List.of("oauth2_authorization", "oauth2_authorization_consent")) {
+            assertThat(rows(table)).as(table).isZero();
+        }
+    }
+
+    private Integer rows(String table) {
+        return jdbc.queryForObject("SELECT count(*) FROM " + table + " WHERE principal_name = ?", Integer.class, username);
+    }
+
+    private void storePrincipal(String refreshToken, Authentication principal) {
+        authorizationService.save(OAuth2Authorization.from(authorizationService.findByToken(refreshToken,
+                OAuth2TokenType.REFRESH_TOKEN)).attribute(Principal.class.getName(), principal).build());
     }
 
     private Authentication storedPrincipal(String refreshToken) {

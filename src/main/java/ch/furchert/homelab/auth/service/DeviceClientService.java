@@ -6,6 +6,7 @@ import ch.furchert.homelab.auth.dto.DeviceClientCreatedResponse;
 import ch.furchert.homelab.auth.dto.DeviceClientResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -52,9 +53,11 @@ public class DeviceClientService {
     private final ClientKindLookup clientKindLookup;
     private final OidcClientProperties properties;
     private final ReservedClientIds reservedClientIds;
+    private final ApiCaller apiCaller;
 
     @Transactional
     public DeviceClientCreatedResponse create(String clientId, String description) {
+        apiCaller.check();
         reservedClientIds.lockIdentityNamespace();
         if (registeredClientRepository.findByClientId(clientId) != null) {
             throw new ResourceConflictException("client already exists", Map.of("clientId", "already exists"));
@@ -145,6 +148,7 @@ public class DeviceClientService {
      */
     @Transactional
     public void delete(String clientId) {
+        apiCaller.check();
         String id;
         try {
             id = jdbcTemplate.queryForObject(

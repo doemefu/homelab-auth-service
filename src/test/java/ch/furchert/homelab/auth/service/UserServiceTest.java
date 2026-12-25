@@ -10,14 +10,13 @@ import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
-import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -55,16 +54,15 @@ class UserServiceTest {
     private ReservedClientIds reservedClientIds;
     @Mock
     private PasswordPolicy passwordPolicy;
-    @Spy
-    private TransactionOperations transactions = TransactionOperations.withoutTransaction();
 
-    @InjectMocks
     private UserService userService;
 
     private User existingUser;
 
     @BeforeEach
     void setUp() {
+        userService = new UserService(userRepository, passwordEncoder, jdbcTemplate, reservedClientIds, passwordPolicy,
+                TransactionOperations.withoutTransaction(), new ApiCaller(userRepository));
         existingUser = new User();
         existingUser.setId(1L);
         existingUser.setUsername("testuser");
@@ -199,6 +197,8 @@ class UserServiceTest {
 
         assertThat(response).isNotNull();
         verify(userRepository).save(any(User.class));
+        verify(jdbcTemplate).update("DELETE FROM oauth2_authorization WHERE principal_name = ?", "updateduser");
+        verify(jdbcTemplate).update("DELETE FROM oauth2_authorization_consent WHERE principal_name = ?", "updateduser");
         // Authorizations for the old username must be revoked before the rename
         verify(jdbcTemplate).update("DELETE FROM oauth2_authorization WHERE principal_name = ?", "testuser");
         verify(jdbcTemplate).update("DELETE FROM oauth2_authorization_consent WHERE principal_name = ?", "testuser");
@@ -420,6 +420,9 @@ class UserServiceTest {
         verify(userRepository).save(saved.capture());
         assertThat(saved.getValue().getSignInValidFrom()).isBetween(before, Instant.now());
         assertThat(saved.getValue().getSignInValidFrom().getNano()).isZero();
+        // Nothing stored under the name belongs to the new user.
+        verify(jdbcTemplate).update("DELETE FROM oauth2_authorization WHERE principal_name = ?", "newuser");
+        verify(jdbcTemplate).update("DELETE FROM oauth2_authorization_consent WHERE principal_name = ?", "newuser");
     }
 
     @Test

@@ -11,6 +11,7 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
 
 import java.time.Instant;
 
@@ -59,8 +60,9 @@ public class AccountLoginProvider extends DaoAuthenticationProvider {
             return users.findByUsernameForShare(username)
                     .filter(user -> AccountSignIn.ACTIVE.equals(user.getStatus()))
                     .filter(user -> validFrom.equals(user.getSignInValidFrom())).isPresent();
-        } catch (DataAccessException e) {
-            // Like a failed read of the user: not a wrong password, so the throttle does not count it.
+        } catch (DataAccessException | TransactionException e) {
+            // The database failed, or no transaction could be opened (for example no free connection). Like a failed
+            // read of the user: not a wrong password, so the throttle does not count it.
             throw new InternalAuthenticationServiceException("account check failed", e);
         }
     }

@@ -52,7 +52,8 @@ public class ApiAccountValidator implements OAuth2TokenValidator<Jwt> {
                 : OAuth2TokenValidatorResult.failure(ACCOUNT_CHANGED);
     }
 
-    private static boolean matches(Jwt token, User user) {
+    /** The rule for a user's token; also used by {@link ApiCaller} when a write has locked the row. */
+    static boolean matches(Jwt token, User user) {
         // iat has whole seconds, so a token from the second of the change may be older than the change: refused.
         Instant validFrom = user.getSignInValidFrom();
         Instant seconds = validFrom.truncatedTo(ChronoUnit.SECONDS);
