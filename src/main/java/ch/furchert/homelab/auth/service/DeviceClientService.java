@@ -6,6 +6,7 @@ import ch.furchert.homelab.auth.dto.DeviceClientCreatedResponse;
 import ch.furchert.homelab.auth.dto.DeviceClientResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -18,6 +19,7 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.security.SecureRandom;
 import java.util.Objects;
@@ -30,8 +32,8 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Lifecycle of IoT device OAuth2 clients (client_kind = 'device'). Methods are
- * transactional so the side-write to the client_kind column happens atomically
+ * Lifecycle of IoT device OAuth2 clients (client_kind = 'device'). Writes run
+ * in a transaction so the side-write to the client_kind column happens atomically
  * with RegisteredClientRepository.save().
  * <p>
  * Security note: create() returns the plaintext client secret exactly once.
@@ -52,17 +54,15 @@ public class DeviceClientService {
     private final ClientKindLookup clientKindLookup;
     private final OidcClientProperties properties;
     private final ReservedClientIds reservedClientIds;
+    private final TransactionOperations transactions;
+    private final ApiCaller apiCaller;
 
-    @Transactional
+    /**
+     * The secret is hashed before the transaction, so no lock is held meanwhile. The checks before it only give the
+     * answer early; the ones under the lock decide.
+     */
     public DeviceClientCreatedResponse create(String clientId, String description) {
-        reservedClientIds.lockIdentityNamespace();
-        if (registeredClientRepository.findByClientId(clientId) != null) {
-            throw new ResourceConflictException("client already exists", Map.of("clientId", "already exists"));
-        }
-        // Client ids and usernames share one namespace (#143): no configured client id, no existing username.
-        if (reservedClientIds.isReserved(clientId) || reservedClientIds.isUsernameTaken(clientId)) {
-            throw new ResourceConflictException("client id not available", Map.of("clientId", "not available"));
-        }
+        requireAvailable(clientId);
 
         String plaintextSecret = generateSecret();
         String hashedSecret = Objects.requireNonNull(clientSecretEncoder.encoder().encode(plaintextSecret),
@@ -75,36 +75,52 @@ public class DeviceClientService {
                     "PasswordEncoder did not emit a {bcrypt} prefix; refusing to persist device client");
         }
 
-        List<String> scopes = properties.getDeviceClients().getAllowedScopes();
-        Duration ttl = Duration.ofSeconds(properties.getDeviceClients().getAccessTokenTtlSeconds());
+        return transactions.execute(status -> {
+            apiCaller.check();
+            reservedClientIds.lockIdentityNamespace();
+            requireAvailable(clientId);
 
-        String id = UUID.randomUUID().toString();
-        Instant now = Instant.now();
-        RegisteredClient client = RegisteredClient.withId(id)
-                .clientId(clientId)
-                .clientIdIssuedAt(now)
-                .clientName(description == null ? clientId : description)
-                .clientSecret(hashedSecret)
-                .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
-                .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
-                .scopes(s -> s.addAll(scopes))
-                .clientSettings(ClientSettings.builder()
-                        .requireProofKey(false)
-                        .requireAuthorizationConsent(false)
-                        .build())
-                .tokenSettings(TokenSettings.builder()
-                        .accessTokenTimeToLive(ttl)
-                        .build())
-                .build();
+            List<String> scopes = properties.getDeviceClients().getAllowedScopes();
+            Duration ttl = Duration.ofSeconds(properties.getDeviceClients().getAccessTokenTtlSeconds());
 
-        registeredClientRepository.save(client);
-        jdbcTemplate.update(
-                "UPDATE oauth2_registered_client SET client_kind = ? WHERE id = ?",
-                CLIENT_KIND_DEVICE, id);
-        clientKindLookup.invalidate(id);
+            String id = UUID.randomUUID().toString();
+            Instant now = Instant.now();
+            RegisteredClient client = RegisteredClient.withId(id)
+                    .clientId(clientId)
+                    .clientIdIssuedAt(now)
+                    .clientName(description == null ? clientId : description)
+                    .clientSecret(hashedSecret)
+                    .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+                    .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
+                    .scopes(s -> s.addAll(scopes))
+                    .clientSettings(ClientSettings.builder()
+                            .requireProofKey(false)
+                            .requireAuthorizationConsent(false)
+                            .build())
+                    .tokenSettings(TokenSettings.builder()
+                            .accessTokenTimeToLive(ttl)
+                            .build())
+                    .build();
 
-        log.info("Created device client '{}'", clientId);
-        return new DeviceClientCreatedResponse(client.getClientId(), plaintextSecret, scopes, now);
+            registeredClientRepository.save(client);
+            jdbcTemplate.update(
+                    "UPDATE oauth2_registered_client SET client_kind = ? WHERE id = ?",
+                    CLIENT_KIND_DEVICE, id);
+            clientKindLookup.invalidate(id);
+
+            log.info("Created device client '{}'", clientId);
+            return new DeviceClientCreatedResponse(client.getClientId(), plaintextSecret, scopes, now);
+        });
+    }
+
+    private void requireAvailable(String clientId) {
+        if (registeredClientRepository.findByClientId(clientId) != null) {
+            throw new ResourceConflictException("client already exists", Map.of("clientId", "already exists"));
+        }
+        // Client ids and usernames share one namespace (#143): no configured client id, no existing username.
+        if (reservedClientIds.isReserved(clientId) || reservedClientIds.isUsernameTaken(clientId)) {
+            throw new ResourceConflictException("client id not available", Map.of("clientId", "not available"));
+        }
     }
 
     public List<DeviceClientResponse> list() {
@@ -145,6 +161,7 @@ public class DeviceClientService {
      */
     @Transactional
     public void delete(String clientId) {
+        apiCaller.check();
         String id;
         try {
             id = jdbcTemplate.queryForObject(

@@ -191,3 +191,9 @@ springdoc:
     path: /api-docs
   swagger-ui:
     path: /swagger-ui.html
+
+logging:
+  level:
+    # Its start-up WARN says that an AuthenticationProvider bean replaces the automatic one. AccountLoginProvider does
+    # that on purpose.
+    org.springframework.security.config.annotation.authentication.configuration.InitializeUserDetailsBeanManagerConfigurer: ERROR

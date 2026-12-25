@@ -5,6 +5,7 @@ import ch.furchert.homelab.auth.config.OidcClientProperties;
 import ch.furchert.homelab.auth.dto.DeviceClientCreatedResponse;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -17,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.util.List;
 
@@ -37,6 +39,8 @@ class DeviceClientServiceTest {
     ClientKindLookup clientKindLookup;
     @Mock
     ReservedClientIds reservedClientIds;
+    @Mock
+    ApiCaller apiCaller;
 
     private OidcClientProperties properties;
 
@@ -49,7 +53,8 @@ class DeviceClientServiceTest {
         properties.getDeviceClients().setAccessTokenTtlSeconds(3600);
         properties.getDeviceClients().setAllowedScopes(List.of("mqtt:pub", "mqtt:sub"));
         service = new DeviceClientService(registeredClientRepository, jdbcTemplate, new ClientSecretEncoder(passwordEncoder),
-                clientKindLookup, properties, reservedClientIds);
+                clientKindLookup, properties, reservedClientIds,
+                TransactionOperations.withoutTransaction(), apiCaller);
     }
 
     @Test
@@ -169,7 +174,9 @@ class DeviceClientServiceTest {
     @Test
     void create_rejectsClientIdEqualToAnExistingUsername() {
         when(registeredClientRepository.findByClientId("wa5-dev-user")).thenReturn(null);
-        when(reservedClientIds.isUsernameTaken("wa5-dev-user")).thenReturn(true);
+        // Taken while the secret was hashed: the check under the lock decides.
+        when(reservedClientIds.isUsernameTaken("wa5-dev-user")).thenReturn(false, true);
+        when(passwordEncoder.encode(any())).thenReturn("{bcrypt}hash");
 
         assertThatThrownBy(() -> service.create("wa5-dev-user", null))
                 .isInstanceOf(ResourceConflictException.class)

@@ -11,6 +11,7 @@ import ch.furchert.homelab.auth.exception.InvalidInputException;
 import ch.furchert.homelab.auth.exception.ResourceConflictException;
 import ch.furchert.homelab.auth.exception.ResourceNotFoundException;
 import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.ApiCaller;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -19,8 +20,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
@@ -35,10 +40,39 @@ public class UserService {
     private final JdbcTemplate jdbcTemplate;
     private final ReservedClientIds reservedClientIds;
     private final PasswordPolicy passwordPolicy;
+    private final TransactionOperations transactions;
+    private final ApiCaller apiCaller;
 
-    @Transactional
+    /**
+     * The bcrypt work is done before the transaction, so no lock is held meanwhile. The checks before it only give the
+     * answer early; the ones under the lock decide.
+     */
     public UserResponse createUser(CreateUserRequest request) {
-        reservedClientIds.lockIdentityNamespace();
+        requireAvailable(request);
+        passwordPolicy.check("password", request.password(), request.username(), request.email());
+        String passwordHash = passwordEncoder.encode(request.password());
+
+        return transactions.execute(status -> {
+            apiCaller.check();
+            reservedClientIds.lockIdentityNamespace();
+            requireAvailable(request);
+
+            User user = new User();
+            user.setUsername(request.username());
+            user.setEmail(request.email());
+            user.setPasswordHash(passwordHash);
+            user.setRole(request.role() != null ? request.role() : Role.USER);
+            // An earlier holder of this username may still have a login session. Whole seconds, like the iat of a
+            // token, so that a token issued in the same second is accepted by the admin API. Limit: a session from the
+            // very second of the creation counts as one of the new user; stored authorizations are deleted in any case.
+            user.setSignInValidFrom(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+            revokeAuthorizations(request.username());
+
+            return UserResponse.from(userRepository.save(user));
+        });
+    }
+
+    private void requireAvailable(CreateUserRequest request) {
         if (reservedClientIds.isReserved(request.username())) {
             throw usernameReserved();
         }
@@ -48,18 +82,6 @@ public class UserService {
         if (userRepository.existsByEmail(request.email())) {
             throw invalid("email already in use", "email", "already in use");
         }
-
-        passwordPolicy.check("password", request.password(), request.username(), request.email());
-
-        Role role = request.role() != null ? request.role() : Role.USER;
-
-        User user = new User();
-        user.setUsername(request.username());
-        user.setEmail(request.email());
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
-        user.setRole(role);
-
-        return UserResponse.from(userRepository.save(user));
     }
 
     public UserPage listUsers(int page, int size) {
@@ -79,7 +101,8 @@ public class UserService {
 
     @Transactional
     public UserResponse updateUser(Long id, UpdateUserRequest request) {
-        User user = findById(id);
+        User user = checkCallerAndLock(id);
+        boolean signInAgain = false;
 
         if (request.username() != null && !request.username().equals(user.getUsername())) {
             reservedClientIds.lockIdentityNamespace();
@@ -93,7 +116,10 @@ public class UserService {
             // oauth2_authorization rows are keyed by principal_name — any refresh tokens
             // issued under the old name would otherwise remain usable after the rename.
             revokeAuthorizations(user.getUsername());
+            // Rows an earlier holder of the new name may have left (for example written back by a refresh).
+            revokeAuthorizations(request.username());
             user.setUsername(request.username());
+            signInAgain = true;
         }
         if (request.email() != null && !request.email().equals(user.getEmail())) {
             if (userRepository.existsByEmail(request.email())) {
@@ -106,11 +132,13 @@ public class UserService {
             // tokens then carry the new role (see the role claim in AuthorizationServerConfig.tokenCustomizer).
             revokeAuthorizations(user.getUsername());
             user.setRole(request.role());
+            signInAgain = true;
         }
         if (request.status() != null) {
             if (!VALID_STATUSES.contains(request.status())) {
                 throw invalid("unsupported status value", "status", "unsupported value");
             }
+            signInAgain |= !request.status().equals(user.getStatus());
             user.setStatus(request.status());
             if ("INACTIVE".equals(request.status())) {
                 // Same revocation as a deletion: a deactivated user's refresh tokens and consents go too,
@@ -118,19 +146,25 @@ public class UserService {
                 revokeAuthorizations(user.getUsername());
             }
         }
+        if (signInAgain) {
+            user.setSignInValidFrom(now());
+        }
 
         return UserResponse.from(userRepository.save(user));
     }
 
     @Transactional
     public void deleteUser(Long id) {
-        User user = findById(id);
+        User user = checkCallerAndLock(id);
         // Same revocation as a password reset: the deleted user's refresh tokens and consents go too.
         revokeAuthorizations(user.getUsername());
         userRepository.deleteById(id);
     }
 
-    @Transactional
+    /**
+     * Sets a new password and requires a new sign-in everywhere. The bcrypt work is done before the transaction, so no
+     * row lock is held meanwhile; for the user's own change the row must then still have the hash that was checked.
+     */
     public void resetPassword(Long id, ResetPasswordRequest request, String callerUsername, boolean isAdmin) {
         User user = findVisible(id, callerUsername, isAdmin);
 
@@ -138,17 +172,57 @@ public class UserService {
             if (request.currentPassword() == null || request.currentPassword().isBlank()) {
                 throw invalid("Current password is required", "currentPassword", "required");
             }
-            if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
-                throw invalid("Current password is incorrect", "currentPassword", "incorrect");
-            }
+            requireCurrentPassword(request, user);
         }
 
         passwordPolicy.check("newPassword", request.newPassword(), user.getUsername(), user.getEmail());
-        user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
-        userRepository.save(user);
-        // Force re-authentication: revoke all active OAuth2 authorizations (including
-        // refresh tokens) so the user must log in again with the new password.
-        revokeAuthorizations(user.getUsername());
+        String newHash = passwordEncoder.encode(request.newPassword());
+        if (isAdmin) {
+            storePassword(id, newHash, null);
+            return;
+        }
+        Optional<User> changed = storePassword(id, newHash, user);
+        if (changed.isPresent()) {
+            // Usually a login that re-encoded the same password. Checked once more, then the caller has to retry.
+            requireCurrentPassword(request, changed.get());
+            if (storePassword(id, newHash, changed.get()).isPresent()) {
+                throw accountChanged();
+            }
+        }
+    }
+
+    private void requireCurrentPassword(ResetPasswordRequest request, User user) {
+        if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+            throw invalid("Current password is incorrect", "currentPassword", "incorrect");
+        }
+    }
+
+    /**
+     * @param checked the user whose current password was verified; null for an admin, who needs none
+     * @return empty when the password was stored; otherwise the current user, whose hash is no longer the checked one
+     */
+    private Optional<User> storePassword(Long id, String newHash, User checked) {
+        return transactions.execute(status -> {
+            User user = checked == null ? checkCallerAndLock(id) : lockById(id);
+            if (checked != null) {
+                if (!user.getUsername().equals(checked.getUsername())) {
+                    throw notFound(id);
+                }
+                if (!"ACTIVE".equals(user.getStatus())) {
+                    throw accountChanged();
+                }
+                if (!user.getPasswordHash().equals(checked.getPasswordHash())) {
+                    return Optional.of(user);
+                }
+            }
+            user.setPasswordHash(newHash);
+            user.setSignInValidFrom(now());
+            userRepository.save(user);
+            // Force re-authentication: revoke all active OAuth2 authorizations (including
+            // refresh tokens) so the user must log in again with the new password.
+            revokeAuthorizations(user.getUsername());
+            return Optional.empty();
+        });
     }
 
     /**
@@ -177,9 +251,28 @@ public class UserService {
         return new ResourceConflictException("username not available", Map.of("username", "not available"));
     }
 
+    private static ResourceConflictException accountChanged() {
+        return new ResourceConflictException("account was changed, try again");
+    }
+
     private User findById(Long id) {
         return userRepository.findById(id)
                 .orElseThrow(() -> notFound(id));
+    }
+
+    /** The administrator's own row and the user to change, locked in a fixed order ({@link ApiCaller}). */
+    private User checkCallerAndLock(Long id) {
+        return apiCaller.checkAndLock(id).orElseThrow(() -> notFound(id));
+    }
+
+    private User lockById(Long id) {
+        return userRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> notFound(id));
+    }
+
+    /** Call it with the row lock held. Microseconds, as the database stores it. */
+    private static Instant now() {
+        return Instant.now().truncatedTo(ChronoUnit.MICROS);
     }
 
     private void revokeAuthorizations(String principalName) {
