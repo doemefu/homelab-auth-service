@@ -31,11 +31,20 @@ public class LoginEventProperties {
     /** Rows older than this (by {@code recorded_at}) are purged. */
     private Duration ttl = Duration.ofHours(72);
 
+    /** At most this many failure and locked rows are kept; the purge deletes the oldest above it. */
+    private int maxFailureRows = 200_000;
+
     /** Rows younger than this are not served yet, so late-committing ids are never skipped. */
     private Duration settle = Duration.ofSeconds(10);
 
     /** Capacity of the bounded insert queue; attempts beyond it are dropped. */
     private int queueCapacity = 1000;
+
+    /** Sustained number of failure and locked events stored per minute; more are dropped. */
+    private int failuresPerMinute = 60;
+
+    /** Failure and locked events accepted at once before {@link #failuresPerMinute} applies. */
+    private int failureBurst = 600;
 
     private int defaultLimit = 500;
 

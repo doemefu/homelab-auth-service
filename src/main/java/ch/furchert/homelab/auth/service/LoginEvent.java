@@ -6,6 +6,10 @@ import java.util.UUID;
 /**
  * Immutable login attempt captured on the request thread and inserted off it.
  * Holds personal data: never log instances of this record.
+ *
+ * @param username trimmed submitted name; the recorder turns it into the stored hash and it is never stored
+ *                 itself. {@code null} when it is longer than any account name.
+ * @param subject  plaintext username, set for {@link #SUCCESS} only
  */
 public record LoginEvent(
         UUID eventId,
@@ -13,7 +17,7 @@ public record LoginEvent(
         String outcome,
         String clientIp,
         String ipSource,
-        String usernameHmac,
+        String username,
         String subject,
         String userAgent) {
 

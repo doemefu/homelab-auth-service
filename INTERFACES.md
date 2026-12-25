@@ -374,7 +374,7 @@ curl -s -u "data-service:${AUTH_CLIENT_SECRET}" \
 |---|---|
 | `outcome` | `success`; `locked` = the account is not `ACTIVE` (checked before the password); `failure` = anything else |
 | `clientIp`, `ipSource` | `CF-Connecting-IP` when it holds a valid IP literal (`cf-connecting-ip`), else the request's remote address (`remote-addr`). Tomcat's RemoteIpValve can already derive the remote address from `X-Forwarded-For`, so both are header-derived; they are trusted only from the callers the NetworkPolicy admits ("Important Notes", item 5, "Client IP"). `clientIp` is `null` when neither is a valid IP. |
-| `usernameHmac` | Lowercase hex `HMAC-SHA256(LOGIN_EVENT_HMAC_KEY, lowercase(trim(submitted username)))`. The key never leaves auth-service. |
+| `usernameHmac` | Lowercase hex `HMAC-SHA256(LOGIN_EVENT_HMAC_KEY, lowercase(trim(submitted username)))` when that name belongs to an existing account (compared without case), so failures can be matched to the successes of the same account. For any other submitted name it is the HMAC of a fresh random value: same format, different for every event, not usable for grouping. The key never leaves auth-service. |
 | `subject` | Plaintext username, set **only** for `success` |
 | `userAgent` | Truncated to 512 characters; `null` when absent |
 
@@ -384,8 +384,11 @@ bearer-token and OAuth2 client authentications are not.
 **Capture and retention.** The Spring Security authentication event listener captures
 the request data on the login thread and hands it to one bounded background writer.
 When its queue is full the event is dropped with a rate-limited WARN, so a login never
-fails or slows down because of telemetry. Rows are purged hourly once `recorded_at` is
-older than 72 h. Privacy: log lines never contain IPs, usernames or user agents, but
+fails or slows down because of telemetry. `failure` and `locked` events are also limited
+to 60 per minute after a burst of 600; the rest is dropped and counted in the same WARN.
+This limit does not apply to `success`. Every 10 minutes rows whose `recorded_at` is older
+than 72 h are purged, then the oldest `failure` and `locked` rows above 200 000; `success`
+rows always stay for the 72 h. Event counts are therefore a lower bound. Privacy: log lines never contain IPs, usernames or user agents, but
 `homelabdb` dumps and Longhorn snapshots capture up to 72 h of outbox rows.
 
 **Configuration.**
@@ -403,8 +406,9 @@ short, the app starts normally, does not seed `data-service`, records nothing, a
 the SOPS variables, a playbook 59 run that creates the Secret keys, and an auth-service
 restart. Rotating the HMAC key breaks HMAC continuity with events already stored in
 data-service. Other settings live under `app.login-events.*`: `ttl` 72h, `settle` 10s,
-`queue-capacity` 1000, `default-limit` 500, `max-limit` 1000, and `purge-cron`, which
-runs hourly.
+`queue-capacity` 1000, `failures-per-minute` 60, `failure-burst` 600, `max-failure-rows`
+200000, `default-limit` 500, `max-limit` 1000, and `purge-cron`, which runs every
+10 minutes.
 
 ### claude-mcp-hub — MCP hub connector (audience-bound tokens)
 

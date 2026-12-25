@@ -67,20 +67,34 @@ kubectl rollout status deployment/auth-service -n apps
 
 ### First-time
 
-1. **Create secrets:**
+1. **Create secrets.** In production, infrastructure playbook 59 creates all three Secrets from the owner's encrypted
+   variables: run it and skip the commands below. For a cluster without that playbook, run the blocks one at a time.
+   They read the values from a prompt or from files, so no value lands in the shell history or the process list.
 ```bash
-kubectl create secret generic homelab-db-credentials -n apps --from-literal=username=<user> --from-literal=password=<pass>
+(
+  printf 'Database username: '; IFS= read -r DB_USER
+  printf 'Database password: '; IFS= read -rs DB_PASS; echo
+  printf 'username=%s\npassword=%s\n' "$DB_USER" "$DB_PASS" |
+    kubectl create secret generic homelab-db-credentials -n apps --from-env-file=/dev/stdin
+)
+```
+```bash
 openssl genrsa -out private.pem 2048
 openssl rsa -in private.pem -pubout -out public.pem
 kubectl create secret generic homelab-auth-rsa-keys -n apps --from-file=private.pem --from-file=public.pem
-kubectl create secret generic homelab-auth-secrets -n apps \
-  --from-literal=device-service-client-secret='{bcrypt}<hash>' \
-  --from-literal=litellm-client-secret-authservice='{bcrypt}<hash>'
 rm private.pem public.pem
+```
+```bash
+(
+  printf 'device-service client secret, {bcrypt} value: '; IFS= read -rs DEVICE_SERVICE; echo
+  printf 'LiteLLM client secret, {bcrypt} value: '; IFS= read -rs LITELLM; echo
+  printf 'device-service-client-secret=%s\nlitellm-client-secret-authservice=%s\n' "$DEVICE_SERVICE" "$LITELLM" |
+    kubectl create secret generic homelab-auth-secrets -n apps --from-env-file=/dev/stdin
+)
 ```
 
    Each client secret value is `{bcrypt}` plus a cost-10 bcrypt hash of the plaintext the client uses (see "Add new
-   OIDC client"). Single quotes keep the shell from expanding the `$` signs in the hash. Values with another encoding
+   OIDC client"); paste it at the prompt without quotes. Values with another encoding
    (for example the plaintext `{noop}`) still work but are logged as a WARN at every start (#100).
 
    Optional keys in `homelab-auth-secrets` for the login-event outbox (NM-4, see `INTERFACES.md` §2 "data-service"):

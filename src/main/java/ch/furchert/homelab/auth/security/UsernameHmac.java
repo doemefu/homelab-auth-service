@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * Keyed username hash for the login-event outbox (docs/060 §7.6):
@@ -18,6 +19,9 @@ import java.util.Locale;
  * because users sometimes type a password into the username field. The key is the UTF-8 bytes of
  * {@code LOGIN_EVENT_HMAC_KEY} and stays in auth-service. This class only computes hashes and
  * never compares them, so no constant-time comparison is involved.
+ * <p>
+ * Only names of existing accounts are hashed this way. For any other submitted name
+ * {@link ch.furchert.homelab.auth.service.LoginEventRecorder} stores {@link #random()}: same format, never repeated.
  */
 @Component
 public class UsernameHmac {
@@ -39,6 +43,11 @@ public class UsernameHmac {
     public String hash(String username) {
         String normalized = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
         return hmacHex(normalized);
+    }
+
+    /** Hash of a fresh random value, in the format of {@link #hash}. */
+    public String random() {
+        return hmacHex(UUID.randomUUID().toString());
     }
 
     String hmacHex(String message) {

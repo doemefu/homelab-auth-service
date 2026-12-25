@@ -1,6 +1,7 @@
 package ch.furchert.homelab.auth.integration;
 
 import ch.furchert.homelab.auth.AbstractIntegrationTest;
+import ch.furchert.homelab.auth.config.LoginEventProperties;
 import ch.furchert.homelab.auth.dto.LoginEventResponse;
 import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
@@ -72,11 +73,13 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
     @Autowired LoginEventFeature feature;
     @Autowired LoginEventOutboxRepository outboxRepository;
     @Autowired LoginEventPurgeJob purgeJob;
+    @Autowired LoginEventProperties properties;
 
     @BeforeEach
     void users() {
         ensureUser("le-active", "ACTIVE");
         ensureUser("le-inactive", "INACTIVE");
+        ensureUser("LE-Mixed", "ACTIVE");
     }
 
     private void ensureUser(String username, String status) {
@@ -149,11 +152,25 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
                         .with(csrf()))
                 .andExpect(redirectedUrl("/login?error"));
 
-        Map<String, Object> row = awaitSingleRow(before, usernameHmac.hash("hunter2-typed-as-username"));
+        Map<String, Object> row = awaitSingleRow(before);
+        assertThat((String) row.get("username_hmac")).matches("[0-9a-f]{64}")
+                .isNotEqualTo(usernameHmac.hash("hunter2-typed-as-username"));
         assertThat(row.get("outcome")).isEqualTo("failure");
         assertThat(row.get("client_ip")).isEqualTo("198.51.100.9");
         assertThat(row.get("ip_source")).isEqualTo("remote-addr");
         assertNoPlaintextUsernameStored(before, "hunter2-typed-as-username");
+    }
+
+    @Test
+    void repeatedUnknownNameIsStoredWithDifferentHashes() throws Exception {
+        assertThat(failedLoginHash("le-nobody")).isNotEqualTo(failedLoginHash("le-nobody"));
+        String tooLong = "le-active" + "x".repeat(500);
+        assertThat(failedLoginHash(tooLong)).matches("[0-9a-f]{64}").isNotEqualTo(usernameHmac.hash(tooLong));
+    }
+
+    @Test
+    void accountNameInAnotherCaseKeepsTheStableHash() throws Exception {
+        assertThat(failedLoginHash(" le-mixed ")).isEqualTo(usernameHmac.hash("LE-Mixed"));
     }
 
     @Test
@@ -188,7 +205,7 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
                         .header("CF-Connecting-IP", "203.0.113.8")
                         .with(csrf()))
                 .andExpect(redirectedUrl("/login?error"));
-        awaitSingleRow(before, usernameHmac.hash("le-shape"));
+        awaitSingleRow(before);
 
         MvcResult result = mockMvc.perform(get("/api/v1/login-events").param("after", String.valueOf(before))
                         .header("Authorization", "Bearer " + dataServiceToken()))
@@ -335,6 +352,31 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
         assertThat(exists(young)).isTrue();
     }
 
+    @Test
+    void purgeKeepsTheNewestFailureRowsAndEverySuccessRow() {
+        jdbcTemplate.update("DELETE FROM login_event_outbox");
+        UUID oldSuccess = insertOutcome("success");
+        UUID oldFailure = insertOutcome("failure");
+        UUID oldLocked = insertOutcome("locked");
+        UUID newLocked = insertOutcome("locked");
+        UUID newSuccess = insertOutcome("success");
+        UUID newFailure = insertOutcome("failure");
+        int limit = properties.getMaxFailureRows();
+        try {
+            properties.setMaxFailureRows(4);
+            purgeJob.purge();
+            assertThat(countAfter(0)).as("at the limit nothing is deleted").isEqualTo(6);
+
+            properties.setMaxFailureRows(2);
+            purgeJob.purge();
+        } finally {
+            properties.setMaxFailureRows(limit);
+        }
+
+        assertThat(List.of(oldFailure, oldLocked)).noneMatch(this::exists);
+        assertThat(List.of(oldSuccess, newLocked, newSuccess, newFailure)).allMatch(this::exists);
+    }
+
     // --- helpers ---------------------------------------------------------------------------
 
     private String dataServiceToken() throws Exception {
@@ -369,16 +411,32 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
         return n == null ? 0 : n;
     }
 
+    /** Submits a wrong password for {@code username} and returns the stored username hash. */
+    private String failedLoginHash(String username) throws Exception {
+        long before = maxId();
+        mockMvc.perform(post("/login").param("username", username).param("password", "wrong")
+                        .header("CF-Connecting-IP", "198.51.100.20")
+                        .with(csrf()))
+                .andExpect(redirectedUrl("/login?error"));
+        return (String) awaitSingleRow(before).get("username_hmac");
+    }
+
     private Map<String, Object> awaitSingleRow(long afterId, String hmac) throws InterruptedException {
+        Map<String, Object> row = awaitSingleRow(afterId);
+        assertThat(row.get("username_hmac")).isEqualTo(hmac);
+        return row;
+    }
+
+    private Map<String, Object> awaitSingleRow(long afterId) throws InterruptedException {
         String sql = """
-                SELECT outcome, host(client_ip) AS client_ip, ip_source, subject, user_agent
-                FROM login_event_outbox WHERE id > ? AND username_hmac = ?
+                SELECT outcome, host(client_ip) AS client_ip, ip_source, username_hmac, subject, user_agent
+                FROM login_event_outbox WHERE id > ?
                 """;
         for (int i = 0; i < 50; i++) {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, afterId, hmac);
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, afterId);
             if (!rows.isEmpty()) {
                 Thread.sleep(200); // a duplicate event would land in the same window
-                rows = jdbcTemplate.queryForList(sql, afterId, hmac);
+                rows = jdbcTemplate.queryForList(sql, afterId);
                 assertThat(rows).as("exactly one event per login attempt").hasSize(1);
                 return rows.getFirst();
             }
@@ -400,6 +458,13 @@ class LoginEventOutboxIntegrationTest extends AbstractIntegrationTest {
                 + "(event_id, occurred_at, outcome, client_ip, ip_source, username_hmac, recorded_at) "
                 + "VALUES (?, now(), 'failure', '192.0.2.1', 'remote-addr', ?, " + recordedAtSql + ")",
                 eventId, "b".repeat(64));
+    }
+
+    private UUID insertOutcome(String outcome) {
+        UUID eventId = UUID.randomUUID();
+        insertRow(eventId, "now()");
+        jdbcTemplate.update("UPDATE login_event_outbox SET outcome = ? WHERE event_id = ?", outcome, eventId);
+        return eventId;
     }
 
     private boolean exists(UUID eventId) {

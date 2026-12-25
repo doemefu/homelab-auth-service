@@ -21,14 +21,14 @@ public class LoginEventOutboxRepository {
 
     private final JdbcTemplate jdbcTemplate;
 
-    public void insert(LoginEvent e) {
+    public void insert(LoginEvent e, String usernameHmac) {
         jdbcTemplate.update("""
                 INSERT INTO login_event_outbox
                     (event_id, occurred_at, outcome, client_ip, ip_source, username_hmac, subject, user_agent)
                 VALUES (?, ?, ?, CAST(? AS inet), ?, ?, ?, ?)
                 """,
                 e.eventId(), Timestamp.from(e.occurredAt()), e.outcome(), e.clientIp(), e.ipSource(),
-                e.usernameHmac(), e.subject(), e.userAgent());
+                usernameHmac, e.subject(), e.userAgent());
     }
 
     /**
@@ -63,5 +63,21 @@ public class LoginEventOutboxRepository {
         return jdbcTemplate.update(
                 "DELETE FROM login_event_outbox WHERE recorded_at < now() - make_interval(secs => ?)",
                 (double) ttl.toSeconds());
+    }
+
+    /**
+     * Keeps the newest {@code maxRows} failure and locked rows and deletes the older ones; success rows are
+     * neither counted nor deleted. Walks the primary key.
+     *
+     * @return number of rows deleted
+     */
+    public int purgeFailuresAbove(int maxRows) {
+        return jdbcTemplate.update("""
+                DELETE FROM login_event_outbox
+                WHERE outcome <> 'success'
+                  AND id <= (SELECT id FROM login_event_outbox
+                             WHERE outcome <> 'success'
+                             ORDER BY id DESC OFFSET ? LIMIT 1)
+                """, Math.max(0, maxRows));
     }
 }
