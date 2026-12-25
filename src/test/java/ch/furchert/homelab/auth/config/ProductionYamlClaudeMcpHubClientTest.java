@@ -1,6 +1,9 @@
 package ch.furchert.homelab.auth.config;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.bind.BindException;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.env.MapPropertySource;
@@ -19,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * docs/080 §4.1 (#107): the claude-mcp-hub client is optional. Checked against the real
@@ -84,6 +88,16 @@ class ProductionYamlClaudeMcpHubClientTest {
         assertThat(hub(env).getPasskeyGrantMaxAge()).isEqualTo(Duration.ofDays(90));
         env.put("CLAUDE_MCP_HUB_REQUIRE_PASSKEY", "true");
         assertThat(hub(env).isRequirePasskey()).isTrue();
+    }
+
+    /** Spec §9.2: a wrong value never counts as "off", an empty one included. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "ture"})
+    void aPasskeyRequirementThatIsNotABooleanIsRefused(String value) {
+        Map<String, Object> env = existingSecrets();
+        env.put("CLAUDE_MCP_HUB_REQUIRE_PASSKEY", value);
+        assertThatThrownBy(() -> hub(env)).isInstanceOf(BindException.class)
+                .hasStackTraceContaining("require-passkey");
     }
 
     @Test

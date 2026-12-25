@@ -123,7 +123,7 @@ The edge rate limit counts the exact paths `/login` and `/oauth2/token` (spec 08
 The step-up provider accepts an assertion only if all of these hold, and otherwise answers 401 without changing the session:
 
 1. The current authentication is a `UsernamePasswordAuthenticationToken` with `FACTOR_PASSWORD`.
-2. The passkey belongs to the user of the current session. This is checked first, because the framework saves counter and `last_used` before it returns the user [S7].
+2. The passkey belongs to the user of the current session. This is checked first, because the framework saves counter and `last_used` before it returns the user [S7]. The check locks the row, and steps 2 to 4 run in one transaction: the framework's save inserts a missing row, so without the lock a passkey removed in the meantime would come back.
 3. The account is read again and is `ACTIVE`. Nothing else is taken from that read.
 4. `WebAuthnRelyingPartyOperations.authenticate` verifies the assertion (challenge, origin, RP id, signature, counter) with **user verification `required`**. The framework default is `preferred`, and the server checks the flag only for `required` [S7]; both options customizers set it.
 
@@ -176,7 +176,7 @@ A phone or a security key can be registered from a computer through the browser'
 - **Name:** required, 1–64 characters after trimming, shown escaped. It is chosen at registration; renaming means remove and register again.
 - **List:** name, created, last used, synchronised or not. Never public keys or credential ids as visible text.
 - **Test:** a button runs the step-up and stays on the page, even if an authorization request is waiting in the session.
-- **Remove:** needs a fresh passkey confirmation. The page asks again before the last one is removed; without a passkey the flagged client is refused (§ 9.2).
+- **Remove:** needs a fresh passkey confirmation. A removal waits for a confirmation that is running with the same passkey; one that comes later is refused. The page asks again before the last one is removed; without a passkey the flagged client is refused (§ 9.2).
 - Removing a passkey ends neither running sessions nor existing grants. After a **loss**, follow § 9.3.
 
 ### 5.4 Account changes
@@ -276,7 +276,8 @@ Principle: the flagged client fails closed, the identity provider keeps running.
 | Requirement on, feature off | E1 and E2 refuse `claude-mcp-hub`; one WARN at start-up. Other clients unaffected |
 | RP id or origins missing or inconsistent (origin not `https`, host not covered by the RP id; `localhost` exempt) | The feature counts as off, one WARN names the property. With the requirement on: as above |
 | Requirement on, the user has no passkey | Refused. With one passkey it works |
-| Value is not a boolean | Start-up fails and the new pod does not become ready. Fix or revert the pull request |
+| Value of a switch is not a boolean, an empty value included | Start-up fails, the new pod does not become ready and the old one keeps serving. Fix or revert the pull request |
+| Entry of the requirement missing or its name misspelled | The default applies: off until PR 6. The start-up line says `none` |
 | Database not reachable | As today: no login at all |
 | An older image without this feature is deployed | The requirement is not enforced. Do this only knowingly |
 
@@ -309,14 +310,15 @@ A database restore brings back the passkeys of the time of the dump; check the l
 
 ## 11. Pull requests
 
-The order is binding, and reverts go in reverse order. Up to PR 3 nothing changes for any user.
+The order is binding, and reverts go in reverse order. Up to PR 4 nothing changes for any user.
 
 | PR | Content | Visible effect | Rollback |
 |---|---|---|---|
 | 1 | Dependency, Flyway migration (V13 or later), JDBC repositories, `app.passkey.*` with validation, software test authenticator, Jackson compatibility test | None | Revert the PR **but keep the migration file**. Without it the next migration with that number fails validation and stops the start-up (same rule as for V8 in `DEPLOYMENT.md`) |
 | 2 | Passkey chain, pages, enrolment codes, step-up provider, behind `app.passkey.enabled=false`; browser test (Q3). The registration controller removes the creation options from the session **before** it verifies, as the framework filter does, so that each challenge is used once; with a test | None in production | Revert, or leave off |
 | 3 | `require-passkey` with E1 and E2 (and the end date of Q2), flag off; gate tests for all clients. Starts after the first, additive step of the audience change (#101) is merged | None | Revert, or leave off |
-| 4 | `INTERFACES.md`, `DEPLOYMENT.md` runbooks (enrolment, switch-on, emergency exit), `CHANGELOG.md`; `PASSKEY_ENABLED=true` in `k8s/deployment.yaml` | The passkey pages exist | Set the value back to `false` |
+| 4 | `INTERFACES.md`, `DEPLOYMENT.md` runbooks (enrolment, switch-on, emergency exit), `CHANGELOG.md`; the row lock of § 4.2 | None | Revert |
+| 4a | `PASSKEY_ENABLED=true` in `k8s/deployment.yaml`, a pull request of its own so that the owner chooses the moment | The passkey pages exist | Set the value back to `false` |
 | 5 | `CLAUDE_MCP_HUB_REQUIRE_PASSKEY=true` in `k8s/deployment.yaml`. **Precondition:** two independent passkeys are registered (§ 5.2), recommended one synchronised key store and one hardware security key kept elsewhere | The hub requires a passkey | Set the value back to `false`; grants from before the switch-on work again unless they were revoked |
 | 6 | Some weeks later: default `true` in `application.yaml` | None | Set the value to `false` in `k8s/deployment.yaml` |
 | Follow-up, `homelab` repository | Note in spec 080 §4.1 and §4.6 and in ADR 0003 | Documentation | — |
@@ -327,11 +329,11 @@ Each pull request needs an independent review. PR 5 is merged only after steps 1
 
 ### 11.1 Owner steps
 
-1. After PR 4 is live, sign in and open `https://auth.furchert.ch/account/passkeys`.
+1. After PR 4a is live, sign in and open `https://auth.furchert.ch/account/passkeys`.
 2. Create an enrolment code (§ 5.1) and register the first passkey. Create a second code and register the second, independent one.
 3. Test each passkey once with "Test passkey" on the same page.
 4. Run the count query (§ 11.2). The result must be 2 or more.
-5. Merge PR 5 and wait for the rollout.
+5. Merge PR 5, wait for the rollout and check that the start-up line reads `Clients that require a passkey: claude-mcp-hub`.
 6. Run "Revoke the authorizations and the consent" for `claude-mcp-hub`.
 7. In Claude, connect again: password, passkey, consent. Check that a hub tool answers.
 8. Sign in to one other application and check that no passkey is requested.

@@ -11,7 +11,7 @@ import org.springframework.security.web.webauthn.management.PublicKeyCredentialU
 import org.springframework.security.web.webauthn.management.UserCredentialRepository;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-/** Passkey storage (#108, tables from V13). No endpoint uses it yet. */
+/** Passkey storage (#108, tables from V13). */
 @Configuration
 public class PasskeyConfig {
 

@@ -1,6 +1,7 @@
 package ch.furchert.homelab.auth.security;
 
 import ch.furchert.homelab.auth.config.PasskeyEnabledCondition;
+import ch.furchert.homelab.auth.repository.OwnPasskeyRepository;
 import ch.furchert.homelab.auth.repository.UserRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -18,14 +19,11 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.savedrequest.HttpSessionRequestCache;
 import org.springframework.security.web.savedrequest.RequestCache;
 import org.springframework.security.web.savedrequest.SavedRequest;
-import org.springframework.security.web.webauthn.api.CredentialRecord;
-import org.springframework.security.web.webauthn.api.PublicKeyCredentialUserEntity;
 import org.springframework.security.web.webauthn.authentication.WebAuthnAuthenticationRequestToken;
-import org.springframework.security.web.webauthn.management.PublicKeyCredentialUserEntityRepository;
 import org.springframework.security.web.webauthn.management.RelyingPartyAuthenticationRequest;
-import org.springframework.security.web.webauthn.management.UserCredentialRepository;
 import org.springframework.security.web.webauthn.management.WebAuthnRelyingPartyOperations;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -48,10 +46,10 @@ public class PasskeyStepUp {
     private static final String DEFAULT_TARGET = "/account/passkeys";
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
-    private final PublicKeyCredentialUserEntityRepository userEntities;
-    private final UserCredentialRepository credentials;
+    private final OwnPasskeyRepository ownPasskeys;
     private final WebAuthnRelyingPartyOperations relyingParty;
     private final UserRepository users;
+    private final TransactionTemplate transaction;
     private final RequestCache requestCache = new HttpSessionRequestCache();
 
     /** @return the current authentication plus a new passkey factor; principal and role stay those of the sign-in */
@@ -64,14 +62,7 @@ public class PasskeyStepUp {
         try {
             RelyingPartyAuthenticationRequest assertion =
                     ((WebAuthnAuthenticationRequestToken) request).getWebAuthnRequest();
-            // Before the verification, because the framework saves counter and last use before it returns the user.
-            if (!isOwnPasskey(current.getName(), assertion)) {
-                throw new Refused("not-own-passkey", null);
-            }
-            if (users.findByUsername(current.getName()).filter(u -> "ACTIVE".equals(u.getStatus())).isEmpty()) {
-                throw new Refused("account-not-active", null);
-            }
-            relyingParty.authenticate(assertion);
+            transaction.executeWithoutResult(status -> verify(current.getName(), assertion));
         } catch (Refused e) {
             throw e;
         } catch (RuntimeException e) {
@@ -84,10 +75,19 @@ public class PasskeyStepUp {
         }).build();
     }
 
-    private boolean isOwnPasskey(String username, RelyingPartyAuthenticationRequest assertion) {
-        PublicKeyCredentialUserEntity own = userEntities.findByUsername(username);
-        CredentialRecord passkey = credentials.findByCredentialId(assertion.getPublicKey().getRawId());
-        return own != null && passkey != null && own.getId().equals(passkey.getUserEntityUserId());
+    /**
+     * Needs a transaction: the lock keeps the passkey from being removed until its counter and last use are saved. The
+     * framework's save inserts a missing row, so it would bring back a passkey that was removed in between.
+     */
+    private void verify(String username, RelyingPartyAuthenticationRequest assertion) {
+        // Before the verification, because the framework saves counter and last use before it returns the user.
+        if (!ownPasskeys.lock(username, assertion.getPublicKey().getRawId())) {
+            throw new Refused("not-own-passkey", null);
+        }
+        if (users.findByUsername(username).filter(u -> "ACTIVE".equals(u.getStatus())).isEmpty()) {
+            throw new Refused("account-not-active", null);
+        }
+        relyingParty.authenticate(assertion);
     }
 
     /**
