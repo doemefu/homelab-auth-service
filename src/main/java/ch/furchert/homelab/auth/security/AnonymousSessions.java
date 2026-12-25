@@ -67,8 +67,9 @@ public class AnonymousSessions implements HttpSessionListener, HttpSessionAttrib
         String network = currentNetwork();
         HttpSession oldest = null;
         synchronized (sessions) {
-            sessions.put(event.getSession(), network);
-            perNetwork.merge(network, 1, Integer::sum);
+            if (sessions.putIfAbsent(event.getSession(), network) == null) {
+                perNetwork.merge(network, 1, Integer::sum);
+            }
             if (sessions.size() > max) {
                 oldest = nextToDrop();
                 forget(oldest);

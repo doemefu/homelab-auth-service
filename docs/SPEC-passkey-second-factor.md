@@ -93,7 +93,7 @@ A missing or expired factor is answered by chain 1's access-denied handling: the
 E1 and E2 match on the flag only. Two side effects are possible for another OIDC client used **in the same browser session after** a step-up. They follow from the framework and are accepted:
 
 - `auth_time` in an id_token issued afterwards is the time of the passkey confirmation, because the framework uses the newest factor [S9].
-- The session id changes at step-up (§ 4.2). A logout started by an application whose id_token is older than the step-up can end on `/login?logout` instead of the application's own page. The session is ended either way.
+- The session id changes at step-up (§ 4.2). A logout started by an application whose id_token is older than the step-up ends the session, but lands on `/login?logout` instead of the application's own page, because the session registry follows the new id.
 
 `ExistingClientsUnchangedGateTest` is extended: with the flag on for `claude-mcp-hub`, every other client gets the same responses and claims with a password-only session.
 

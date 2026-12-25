@@ -92,6 +92,17 @@ class AnonymousSessionsTest {
     }
 
     @Test
+    void aSessionReportedTwiceCountsOnce() {
+        MockHttpSession oldest = open("192.0.2.1");
+        List<MockHttpSession> many = open("198.51.100.7", 30);
+        many.forEach(session -> sessions.sessionCreated(new HttpSessionEvent(session)));
+        IntStream.range(0, MAX - 30).forEach(i -> open("203.0.113." + i));
+
+        assertThat(oldest.isInvalid()).isTrue();
+        assertThat(many).noneMatch(MockHttpSession::isInvalid);
+    }
+
+    @Test
     void endedAndSignedInSessionsNoLongerCount() {
         List<MockHttpSession> ended = open("198.51.100.7", 30);
         List<MockHttpSession> signedIn = open("198.51.100.7", 30);

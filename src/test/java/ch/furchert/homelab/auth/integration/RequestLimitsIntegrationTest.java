@@ -15,9 +15,15 @@ import org.springframework.boot.health.actuate.endpoint.HealthEndpointGroups;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.ByteArrayInputStream;
 import java.net.URI;
@@ -48,7 +54,9 @@ import static org.springframework.security.web.context.HttpSessionSecurityContex
  * its session listeners. The JDK client gets the Secure session cookie by hand, because the server speaks plain HTTP.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@TestPropertySource(properties = "app.session.max-anonymous=" + RequestLimitsIntegrationTest.MAX_ANONYMOUS)
+@TestPropertySource(properties = {"app.session.max-anonymous=" + RequestLimitsIntegrationTest.MAX_ANONYMOUS,
+        "app.passkey.enabled=true", "app.passkey.rp-id=auth.test.local",
+        "app.passkey.allowed-origins=https://auth.test.local"})
 @DirtiesContext
 class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
 
@@ -67,17 +75,25 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
     PasswordEncoder passwordEncoder;
     @Autowired
     HealthEndpointGroups healthGroups;
+    @Autowired
+    MockMvc mockMvc;
+    @Autowired
+    JdbcTemplate jdbc;
 
     private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NEVER).build();
 
     @BeforeEach
     void user() {
-        if (users.findByUsername(USER).isEmpty()) {
+        createUser(USER, PASSWORD);
+    }
+
+    private void createUser(String username, String password) {
+        if (users.findByUsername(username).isEmpty()) {
             User user = new User();
-            user.setUsername(USER);
-            user.setEmail(USER + "@test.local");
-            user.setPasswordHash(passwordEncoder.encode(PASSWORD));
+            user.setUsername(username);
+            user.setEmail(username + "@test.local");
+            user.setPasswordHash(passwordEncoder.encode(password));
             user.setRole(Role.USER);
             users.save(user);
         }
@@ -197,6 +213,16 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
                 + URLEncoder.encode(csrf(browser.get("/login")), StandardCharsets.UTF_8);
         assertThat(location(browser.post("/login", "Application/X-WWW-Form-Urlencoded; charset=UTF-8", chunked(form))))
                 .isEqualTo("/login?signed-in");
+    }
+
+    @Test
+    void aChunkedFormIsReadAsUtf8() throws Exception {
+        String password = "gr\u00fcne-\u00c4pfel-1";
+        createUser("limits-umlaut", password);
+        Browser browser = new Browser();
+        String form = "username=limits-umlaut&password=" + URLEncoder.encode(password, StandardCharsets.UTF_8)
+                + "&_csrf=" + URLEncoder.encode(csrf(browser.get("/login")), StandardCharsets.UTF_8);
+        assertThat(location(browser.post("/login", FORM, chunked(form)))).isEqualTo("/login?signed-in");
     }
 
     @Test
@@ -383,6 +409,10 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
         Arrays.stream(context().getManager().findSessions()).forEach(Session::expire);
         Browser browser = new Browser();
         browser.login();
+        return AuthCodeFlow.payload(idToken(browser, endSessionFirst));
+    }
+
+    private String idToken(Browser browser, boolean endSessionFirst) throws Exception {
         AuthCodeFlow.Pkce pkce = AuthCodeFlow.pkce();
         String code = AuthCodeFlow.param(location(browser.get(authorizePath(pkce))), "code");
         if (endSessionFirst) {
@@ -394,7 +424,51 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
                 .POST(BodyPublishers.ofString("grant_type=authorization_code&code=" + code + "&code_verifier=" + pkce.verifier()
                         + "&redirect_uri=" + URLEncoder.encode("https://app.test.local/callback", StandardCharsets.UTF_8)))
                 .build(), BodyHandlers.ofString()).body();
-        return AuthCodeFlow.payload(tokens.split("\"id_token\":\"")[1].split("\"")[0]);
+        return tokens.split("\"id_token\":\"")[1].split("\"")[0];
+    }
+
+    @Test
+    void afterAChangeOfTheSessionIdALogoutWithTheFirstIdTokenEndsOnTheLoginPage() throws Exception {
+        SoftwareAuthenticator authenticator = new SoftwareAuthenticator(SoftwareAuthenticator.Algorithm.ES256, "https://auth.test.local");
+        MockHttpSession enrolment = (MockHttpSession) mockMvc.perform(MockMvcRequestBuilders.post("/login")
+                .param("username", USER).param("password", PASSWORD).with(SecurityMockMvcRequestPostProcessors.csrf()))
+                .andReturn().getRequest().getSession();
+        new PasskeyFlow(mockMvc, jdbc, users, passwordEncoder).enrol(enrolment, USER, authenticator);
+
+        assertThat(logoutAfter(browser -> { })).isEqualTo("https://app.test.local");
+        assertThat(logoutAfter(browser -> stepUp(browser, authenticator))).isEqualTo("/login?logout");
+        assertThat(logoutAfter(Browser::login)).isEqualTo("/login?logout");
+    }
+
+    private interface Step {
+        void run(Browser browser) throws Exception;
+    }
+
+    /** Where the logout ends after an OpenID sign-in and the step; the session has ended in every case. */
+    private String logoutAfter(Step step) throws Exception {
+        Browser browser = new Browser();
+        browser.login();
+        String idToken = idToken(browser, false);
+        step.run(browser);
+        String target = location(browser.get("/connect/logout?id_token_hint=" + idToken
+                + "&post_logout_redirect_uri=" + URLEncoder.encode("https://app.test.local", StandardCharsets.UTF_8)));
+        assertThat(browser.session()).isNull();
+        return target;
+    }
+
+    private void stepUp(Browser browser, SoftwareAuthenticator authenticator) throws Exception {
+        String before = browser.cookie;
+        String csrf = csrf(browser.get("/login"));
+        String options = postJson(browser, csrf, "/webauthn/authenticate/options", "").body();
+        HttpResponse<String> confirmed = postJson(browser, csrf, "/login/webauthn",
+                authenticator.get(JsonMapper.builder().build().readTree(options)));
+        assertThat(confirmed.statusCode()).as(confirmed.body()).isEqualTo(200);
+        assertThat(browser.cookie).isNotEqualTo(before);
+    }
+
+    private HttpResponse<String> postJson(Browser browser, String csrf, String path, String body) throws Exception {
+        return browser.send(browser.request(path).header("Content-Type", JSON).header("X-CSRF-TOKEN", csrf)
+                .POST(BodyPublishers.ofString(body)));
     }
 
     // --- health groups ---

@@ -152,6 +152,9 @@ GET /connect/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<registere
   - Authorizations are purged by `TokenCleanupScheduler` roughly 7 days after login (the
     refresh-token TTL).
   - An ID token issued in a different IdP browser session (`sid` mismatch) is rejected.
+  - A passkey confirmation or a second sign-in in the same browser session changes the session id, so a
+    logout with an ID token issued before it ends the IdP session but lands on `/login?logout` instead of
+    the `post_logout_redirect_uri`.
 - On success: the IdP session is ended and the browser is redirected to the registered
   `post_logout_redirect_uri`.
 - On error (the hint does not resolve, for example because its authorization row has been purged):
