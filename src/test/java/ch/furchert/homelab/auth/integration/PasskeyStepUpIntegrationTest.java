@@ -187,9 +187,11 @@ class PasskeyStepUpIntegrationTest extends AbstractIntegrationTest {
         jdbc.update("UPDATE users SET status = 'INACTIVE' WHERE username = ?", USER);
         entityManager.clear();
 
-        flow.confirm(session, authenticator).andExpect(status().isUnauthorized());
+        // The session ends with the first request, before a challenge is issued.
+        mockMvc.perform(post("/webauthn/authenticate/options").session(session).with(csrf()))
+                .andExpect(status().isUnauthorized());
 
-        assertThat(passkeyFactors(session)).isEmpty();
+        assertThat(session.isInvalid()).isTrue();
     }
 
     @Test

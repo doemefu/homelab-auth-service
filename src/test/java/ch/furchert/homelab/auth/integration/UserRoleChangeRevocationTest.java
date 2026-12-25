@@ -31,8 +31,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * Changing a user's role revokes the user's authorizations (refresh tokens) and consents, like setting the
- * user to INACTIVE. A login session from before the change never yields more than the lower of the old and
- * new role: a demotion applies at once, a promotion at the next sign-in. Real database, real auth-code flow.
+ * user to INACTIVE. A login session from before the change leads to the login page; the new sign-in has the new
+ * role. Real database, real auth-code flow.
  */
 class UserRoleChangeRevocationTest extends AbstractIntegrationTest {
 
@@ -87,7 +87,7 @@ class UserRoleChangeRevocationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void tokensFromALoginSessionOpenedBeforeTheRoleChangeCarryTheNewRole() throws Exception {
+    void aDemotionNeedsANewSignInWhichCarriesTheNewRole() throws Exception {
         AuthCodeFlow flow = new AuthCodeFlow(mockMvc, objectMapper, userRepository, passwordEncoder, jdbc, jwkSource);
         flow.createUser("fcdemoted", "password123", Role.ADMIN);
         long id = userRepository.findByUsername("fcdemoted").orElseThrow().getId();
@@ -100,15 +100,14 @@ class UserRoleChangeRevocationTest extends AbstractIntegrationTest {
 
         userService.updateUser(id, new UpdateUserRequest(null, null, Role.USER, null));
 
-        // Same browser session, no new sign-in: the session still holds the ROLE_ADMIN principal.
+        assertLedToLogin(mockMvc.perform(AuthCodeFlow.authorize(req, AuthCodeFlow.pkce()).session(session)).andReturn());
+
         AuthCodeFlow.Pkce p2 = AuthCodeFlow.pkce();
-        MvcResult second = mockMvc.perform(AuthCodeFlow.authorize(req, p2).session(session)).andReturn();
-        assertThat(role(flow, second, p2)).isEqualTo("USER");
+        assertThat(role(flow, flow.authorizeAs(req, "fcdemoted", "password123", p2), p2)).isEqualTo("USER");
     }
 
     @Test
     void aPromotionAppliesOnlyAfterANewSignIn() throws Exception {
-        // Same path as a username reused after a rename: the session's role differs from the row's.
         AuthCodeFlow flow = new AuthCodeFlow(mockMvc, objectMapper, userRepository, passwordEncoder, jdbc, jwkSource);
         flow.createUser("fcpromoted", "password123", Role.USER);
         long id = userRepository.findByUsername("fcpromoted").orElseThrow().getId();
@@ -121,12 +120,14 @@ class UserRoleChangeRevocationTest extends AbstractIntegrationTest {
 
         userService.updateUser(id, new UpdateUserRequest(null, null, Role.ADMIN, null));
 
-        AuthCodeFlow.Pkce p2 = AuthCodeFlow.pkce();
-        MvcResult second = mockMvc.perform(AuthCodeFlow.authorize(req, p2).session(session)).andReturn();
-        assertThat(role(flow, second, p2)).isEqualTo("USER");
+        assertLedToLogin(mockMvc.perform(AuthCodeFlow.authorize(req, AuthCodeFlow.pkce()).session(session)).andReturn());
 
         AuthCodeFlow.Pkce p3 = AuthCodeFlow.pkce();
         assertThat(role(flow, flow.authorizeAs(req, "fcpromoted", "password123", p3), p3)).isEqualTo("ADMIN");
+    }
+
+    private static void assertLedToLogin(MvcResult result) {
+        assertThat(result.getResponse().getRedirectedUrl()).endsWith("/login").doesNotContain("code=");
     }
 
     private String role(AuthCodeFlow flow, MvcResult authorized, AuthCodeFlow.Pkce p) throws Exception {

@@ -12,14 +12,14 @@ public class TokenCleanupScheduler {
 
     private final JdbcTemplate jdbcTemplate;
 
-    @Scheduled(fixedRate = 3_600_000)
+    @Scheduled(fixedRate = 600_000)
     @Transactional
     public void purgeExpiredAuthorizations() {
         // Deletes authorizations in two cases:
         // 1. At least one expires_at column is set AND the maximum expiration time has passed.
         //    COALESCE replaces NULL with epoch so GREATEST works correctly on partially-populated rows.
-        // 2. All expires_at columns are NULL (abandoned/in-progress flow) AND the authorization was
-        //    created more than 24 hours ago — allowing time for user interaction before cleanup.
+        // 2. All expires_at columns are NULL (consent page open, no code yet) AND the row was created more than
+        //    1 hour ago (created_at, V15). The login session of an unused consent page ends after 30 minutes.
         jdbcTemplate.update("""
                 DELETE FROM oauth2_authorization
                 WHERE (
@@ -47,7 +47,7 @@ public class TokenCleanupScheduler {
                     AND oidc_id_token_expires_at      IS NULL
                     AND user_code_expires_at          IS NULL
                     AND device_code_expires_at        IS NULL
-                    AND authorization_code_issued_at  < NOW() - INTERVAL '24 hours'
+                    AND created_at                    < NOW() - INTERVAL '1 hour'
                 )
                 """);
     }

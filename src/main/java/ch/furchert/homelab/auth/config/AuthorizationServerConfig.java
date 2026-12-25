@@ -1,11 +1,12 @@
 package ch.furchert.homelab.auth.config;
 
-import ch.furchert.homelab.auth.entity.Role;
 import ch.furchert.homelab.auth.entity.User;
-import ch.furchert.homelab.auth.repository.UserRepository;
+import ch.furchert.homelab.auth.security.AccountSignIn;
 import ch.furchert.homelab.auth.security.AuditingAuthorizationConsentService;
+import ch.furchert.homelab.auth.security.BoundedAuthorizationService;
 import ch.furchert.homelab.auth.security.ClientAuthenticationErrorHandler;
 import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
+import ch.furchert.homelab.auth.security.ClientUserAllowlist;
 import ch.furchert.homelab.auth.security.IdTokenRejectingValidator;
 import ch.furchert.homelab.auth.security.LoginThrottle;
 import ch.furchert.homelab.auth.security.OidcUserInfoMapper;
@@ -32,12 +33,13 @@ import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcOperations;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
-import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
@@ -45,6 +47,7 @@ import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.JwtException;
@@ -74,7 +77,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 @Configuration
@@ -172,20 +174,16 @@ public class AuthorizationServerConfig {
      * Server's default handler turns that into a bare {@code 400 invalid_token} error
      * page and leaves the IdP's own session alive.
      * <p>
-     * Ending the local session on <em>any</em> logout failure would turn this GET endpoint
-     * into a cross-site forced-logout link — e.g. {@code <img src="/connect/logout?id_token_hint=garbage">}
-     * embedded on an unrelated site would log the victim out, regardless of whether
-     * {@code id_token_hint} ever belonged to them. To close that hole, the local session is
-     * only ended when the hint is a JWT whose <em>signature</em> verifies against this
-     * server's own signing key ({@link #idTokenHintSignatureDecoder()}) — proof
-     * that it was genuinely issued by this IdP to some past RP session, even though the
-     * lookup above failed. Only the signature is checked (no timestamp/issuer validation):
-     * an expired or already-purged hint is still evidence of a legitimate former session
-     * and must still end it, matching the resolvable-hint success path. A forged or
-     * garbage hint cannot produce a valid signature and falls back to the standard
-     * behavior — {@code response.sendError(400, ...)} — leaving the IdP's session
-     * untouched.
-     * <p>
+     * This handler decides in the following order:
+     * <ol>
+     *   <li>The hint is not a JWT signed by this server ({@link #idTokenHintSignatureDecoder()}): the standard
+     *       {@code 400}. Only the signature is checked; an expired or already purged ID token still counts.</li>
+     *   <li>Nobody is signed in: the redirect below, without touching the session (a sign-in may be waiting in it).</li>
+     *   <li>The hint is an ID token ({@link IdTokenRejectingValidator#isIdToken}) of the signed-in user: the local
+     *       session ends, then the redirect.</li>
+     *   <li>Anything else, that is an ID token of another user or a token of another type: {@code 400}, and the
+     *       session stays. A GET link can carry any token, so only the user's own ID token ends the session.</li>
+     * </ol>
      * The redirect target is fixed to {@code /login?logout} rather than the client's
      * requested {@code post_logout_redirect_uri}: that URI can only be validated against
      * the registered client once the {@code id_token_hint} has resolved, so honoring it
@@ -195,26 +193,32 @@ public class AuthorizationServerConfig {
         JwtDecoder idTokenHintSignatureDecoder = idTokenHintSignatureDecoder();
         return (HttpServletRequest request, HttpServletResponse response, AuthenticationException exception) -> {
             String hint = request.getParameter("id_token_hint");
-            boolean genuine = false;
+            Jwt token = null;
             if (hint != null && !hint.isBlank()) {
                 try {
-                    idTokenHintSignatureDecoder.decode(hint);
-                    genuine = true;
+                    token = idTokenHintSignatureDecoder.decode(hint);
                 } catch (JwtException e) {
-                    genuine = false;
+                    // Stays null: not signed by this server.
                 }
             }
+            Authentication user = SecurityContextHolder.getContext().getAuthentication();
+            boolean signedIn = user != null && user.isAuthenticated() && !(user instanceof AnonymousAuthenticationToken);
+            boolean ownIdToken = signedIn && token != null && IdTokenRejectingValidator.isIdToken(token)
+                    && user.getName().equals(token.getSubject());
 
             if (exception instanceof OAuth2AuthenticationException oauth2Exception) {
                 OAuth2Error error = oauth2Exception.getError();
                 log.warn("OIDC logout rejected: {} ({}) — {}", error.getErrorCode(), error.getDescription(),
-                        genuine ? "server-signed id_token_hint, performing local logout"
-                                : "id_token_hint not verifiable, returning standard error response");
+                        token == null ? "id_token_hint not verifiable, returning standard error response"
+                                : !signedIn ? "server-signed id_token_hint, nobody is signed in"
+                                : ownIdToken ? "ID token of the signed-in user, performing local logout"
+                                : "id_token_hint is not an ID token of the signed-in user, session kept");
             }
 
-            if (genuine) {
-                new SecurityContextLogoutHandler().logout(request, response,
-                        SecurityContextHolder.getContext().getAuthentication());
+            if (ownIdToken) {
+                new SecurityContextLogoutHandler().logout(request, response, user);
+            }
+            if (ownIdToken || (token != null && !signedIn)) {
                 response.sendRedirect("/login?logout");
             } else if (exception instanceof OAuth2AuthenticationException oauth2Exception) {
                 response.sendError(HttpStatus.BAD_REQUEST.value(), oauth2Exception.getError().toString());
@@ -279,11 +283,13 @@ public class AuthorizationServerConfig {
         return new JdbcRegisteredClientRepository(jdbcOperations);
     }
 
+    /** At most 20 unfinished authorizations per user and client ({@link BoundedAuthorizationService}). */
     @Bean
     public OAuth2AuthorizationService authorizationService(
             JdbcOperations jdbcOperations,
             RegisteredClientRepository registeredClientRepository) {
-        return new JdbcOAuth2AuthorizationService(jdbcOperations, registeredClientRepository);
+        return new BoundedAuthorizationService(
+                new JdbcOAuth2AuthorizationService(jdbcOperations, registeredClientRepository), jdbcOperations);
     }
 
     /**
@@ -311,8 +317,7 @@ public class AuthorizationServerConfig {
      * Adds JWT claims:
      * <ul>
      *   <li>{@code role}: the role at sign-in if the {@code users} table still has it, otherwise
-     *       {@code USER}. Only fires for user-driven grants (principal with a ROLE_ authority); a deleted
-     *       or INACTIVE user gets {@code invalid_grant} instead of a token.</li>
+     *       {@code USER}. Every grant except client_credentials.</li>
      *   <li>{@code device_id}: the clientId of the registered client, added ONLY for
      *       client_credentials access tokens whose client_kind = 'device'. Mosquitto's
      *       JWT plugin uses this for MQTT ACL evaluation.</li>
@@ -324,11 +329,14 @@ public class AuthorizationServerConfig {
      * </ul>
      * Tokens of any grant other than client_credentials whose authorized scopes contain a service scope
      * ({@link ServiceScopes}) are refused with {@code invalid_grant} (#143), and so are user grants without a
-     * passkey confirmation for clients that require one ({@link PasskeyRequirement}, #108).
+     * passkey confirmation for clients that require one ({@link PasskeyRequirement}, #108). User grants whose sign-in
+     * no longer stands for the account ({@link AccountSignIn}) get {@code invalid_grant} for every client, and so does
+     * the exchange of a code when the user is not on the client's allowlist; a refresh does not check the allowlist.
      */
     @Bean
     public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer(ClientKindLookup clientKindLookup,
-                                                                    UserRepository userRepository,
+                                                                    AccountSignIn accountSignIn,
+                                                                    ClientUserAllowlist clientUserAllowlist,
                                                                     PasskeyRequirement passkeyRequirement) {
         return context -> {
             boolean isAccessToken = OAuth2TokenType.ACCESS_TOKEN.equals(context.getTokenType());
@@ -353,6 +361,17 @@ public class AuthorizationServerConfig {
                         "This client is not configured", null));
             }
             AuthorizationGrantType grant = context.getAuthorizationGrantType();
+            // The stored authorization keeps the principal from sign-in, so the account is checked on every token,
+            // before any client-specific shaping. This also covers a row that a refresh wrote back after a revocation.
+            User user = AuthorizationGrantType.CLIENT_CREDENTIALS.equals(grant) ? null
+                    : accountSignIn.accountOf(context.getPrincipal())
+                    .orElseThrow(() -> new OAuth2AuthenticationException(new OAuth2Error(
+                            OAuth2ErrorCodes.INVALID_GRANT, "A new sign-in is required", null)));
+            if (AuthorizationGrantType.AUTHORIZATION_CODE.equals(grant)
+                    && !clientUserAllowlist.permits(context.getRegisteredClient(), user.getUsername())) {
+                throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
+                        "The user is not allowed for this client", null));
+            }
             String clientId = context.getRegisteredClient().getClientId();
             String audience = oidcClientProperties.findClient(clientId)
                     .map(OidcClientProperties.ClientDefinition::getAccessTokenAudience)
@@ -372,22 +391,9 @@ public class AuthorizationServerConfig {
                 addServiceAudiences(context);
             }
 
-            // role claim — only for user-driven grants (ROLE_* authorities). The login session and stored
-            // authorizations keep the principal from sign-in, so the users row is checked on every token:
-            // a deleted or INACTIVE user gets none, and a role that differs from the one at sign-in (role
-            // change, or a username reused after a rename) yields USER until the user signs in again.
-            Optional<String> loginRole = context.getPrincipal().getAuthorities().stream()
-                    .map(GrantedAuthority::getAuthority)
-                    .filter(a -> a.startsWith("ROLE_"))
-                    .map(a -> a.substring("ROLE_".length()))
-                    .findFirst();
-            if (loginRole.isPresent()) {
-                User user = userRepository.findByUsername(context.getPrincipal().getName())
-                        .filter(u -> "ACTIVE".equals(u.getStatus()))
-                        .orElseThrow(() -> new OAuth2AuthenticationException(new OAuth2Error(
-                                OAuth2ErrorCodes.INVALID_GRANT, "User is not active", null)));
-                String role = user.getRole().name().equals(loginRole.get()) ? loginRole.get() : Role.USER.name();
-                context.getClaims().claim("role", role);
+            // A role that differs from the one at sign-in yields USER until the user signs in again.
+            if (user != null) {
+                context.getClaims().claim("role", AccountSignIn.roleOf(user, context.getPrincipal()).name());
             }
 
             // device_id claim — client_credentials access tokens for device clients

@@ -105,7 +105,22 @@ Standard OIDC claims plus custom claims:
 }
 ```
 
-The `role` claim contains the user's role (`USER` or `ADMIN`). Every token is checked against the `users` table when it is issued, also on refresh and when an existing login session is reused: if the role there differs from the role at sign-in, the token gets `USER` until the user signs in again, and a deleted or `INACTIVE` user gets `invalid_grant` instead of a token.
+The `role` claim contains the user's role (`USER` or `ADMIN`). If the role in the `users` table differs from the role at sign-in, the token gets `USER` until the user signs in again.
+
+### When a New Sign-In Is Required
+
+A sign-in stands for the account until the password is reset, the username, role or status changes, or the user is
+deleted. An e-mail change does not count. Afterwards, for every client:
+
+- `/oauth2/authorize` leads to `/login`, also from a browser that is still signed in here and from an open consent page.
+- The token endpoint answers `400 invalid_grant` for a code or refresh token from the earlier sign-in.
+- `/userinfo` answers `401 invalid_token`, and the admin API (§4) `401`, for an access token from before the change.
+- **Other resource servers accept an access token that is already issued until it expires** (15 minutes by default, 10
+  for `claude-mcp-hub` and `claude-club-mcp`), because they check it without asking this service.
+
+A sign-in belongs to the account, not to the username, also when the name is given to another user. A login session here
+also ends 12 hours after the password was entered, or after 30 minutes without a request. For clients with a user
+allowlist, the allowlist is checked at the authorization request and again when the code is exchanged, not on refresh.
 
 ### Access Token Audience
 
@@ -140,7 +155,9 @@ infrastructure `docs/054-access-token-audiences.md`, #101). ID tokens keep `aud`
 }
 ```
 
-Note: The `role` claim in UserInfo is **not** prefixed with `ROLE_`.
+Note: The `role` claim in UserInfo is **not** prefixed with `ROLE_`. It follows the same rule as in the tokens: `USER`
+when the role differs from the one at sign-in. If the sign-in no longer stands for the account, the answer is
+`401 invalid_token` ("When a New Sign-In Is Required" above).
 
 ### RP-Initiated Logout
 
@@ -152,18 +169,25 @@ GET /connect/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<registere
   - Authorizations are purged by `TokenCleanupScheduler` roughly 7 days after login (the
     refresh-token TTL).
   - An ID token issued in a different IdP browser session (`sid` mismatch) is rejected.
+  - A passkey confirmation or a second sign-in in the same browser session changes the session id, so a
+    logout with an ID token issued before it ends the IdP session but lands on `/login?logout` instead of
+    the `post_logout_redirect_uri`.
 - On success: the IdP session is ended and the browser is redirected to the registered
   `post_logout_redirect_uri`.
-- On error: if `id_token_hint` is a token **signed by this server** (even if it is
-  expired or its authorization row has already been purged), the IdP still ends its
-  local session and redirects to `/login?logout` — never to the requested URI, since it
-  cannot be validated against the registered client without a resolvable
-  `id_token_hint`. Any other hint (missing, forged, garbage) gets the standard
-  `400 invalid_token` error page instead, and the IdP session is left untouched — this
-  keeps `/connect/logout?id_token_hint=<anything>` from being usable as a cross-site
-  forced-logout link.
+- On error (the hint does not resolve, for example because its authorization row has been purged):
+
+  | Hint | Signed in at the IdP | Answer |
+  |------|----------------------|--------|
+  | missing, or not signed by this server | yes or no | `400` error page, session unchanged |
+  | signed by this server | no | redirect to `/login?logout` |
+  | an ID token (also an expired one) whose `sub` is the signed-in user | yes | the IdP session ends, redirect to `/login?logout` |
+  | an ID token of another user, or a token of another type | yes | `400` error page, session unchanged |
+
+  The redirect never goes to the requested URI, which cannot be validated against the registered client without
+  a resolvable hint.
 - RPs whose own session outlives ~7 days (e.g. furchert-ch's 30-day sliding Auth.js
-  session) should expect the `/login?logout` landing in that case, not an error page.
+  session) should expect the `/login?logout` landing in that case, not an error page,
+  unless another user is signed in at the IdP (`400` page).
 - **ID tokens are never valid bearer tokens.** `id_token_hint` at this endpoint is the
   only use of an ID token that this IdP accepts. RPs may therefore pass the ID token in the
   logout redirect URL: furchert-ch does this, and the hint then also shows up in browser
@@ -633,6 +657,7 @@ The REST API uses **Bearer token authentication** with JWT tokens obtained via O
 - **Header:** `Authorization: Bearer <token>`
 - **Token Type:** Access token from OIDC token endpoint. **ID tokens are rejected** with `401`, recognised by their `azp` claim: Spring Authorization Server sets `azp` on every ID token and on no access token. ID tokens are signed with the same key and carry `role` too, so without this check an ID token, which every OIDC client receives, would act as an access token for its 30 min lifetime.
 - **Audience (#101):** only access tokens whose `aud` contains this API's own name, `https://auth.furchert.ch/api/v1`, are accepted; any other token answers `401`, also one with `role: ADMIN` and also one that names only a client id (for example a token issued to LiteLLM). §1 "Access Token Audience" lists the tokens that carry it. A new caller needs a mapped scope (`app.oidc.scope-audiences`) or, for user tokens, `user-token-audiences` on its client; a new service scope also needs an entry in `ServiceScopes` (code). It applies to `/api/v1/**` only; `/userinfo` is not affected by this rule.
+- **Account:** a user's token (it carries `role`) is accepted only while the user is `ACTIVE`, still has that role, and has not been changed since the token was issued (§1 "When a New Sign-In Is Required"); otherwise `401`. A user who changes the own password needs a new sign-in for the next call. `iat` has whole seconds, so a token issued in the same second as the change is refused too. The writes of an `ADMIN` (`/users`, `/clients`, the password reset of a user) check the caller again right before they store anything, so a request that was waiting while the caller's own account was changed answers `401` and changes nothing. Tokens of services (`client_credentials`) are not affected.
 
 ### Authorization Rules
 
@@ -689,12 +714,13 @@ IoT device (§8). It may check `sub` in addition, to tell services apart, but ne
 `"Current password is incorrect"` / `{"currentPassword": "required" | "incorrect"}`, `"page must be >= 0"`,
 `"size must be between 1 and 100"`, and for `GET /login-events` `"after must be >= 0"` / `{"after": "must be >= 0"}`
 and `"limit must be between 1 and 1000"` / `{"limit": "must be between 1 and 1000"}`; `404` `"unknown user"` and `"unknown client"`; `409` `"client already exists"`
-/ `{"clientId": "already exists"}`, `"client id not available"` / `{"clientId": "not available"}` and
-`"username not available"` / `{"username": "not available"}`. Any other
+/ `{"clientId": "already exists"}`, `"client id not available"` / `{"clientId": "not available"}`,
+`"username not available"` / `{"username": "not available"}`, and `"account was changed, try again"` for a change of the
+own password while the same account is being changed. Any other
 `400` from a rejected argument answers `"invalid request"`. Request-validation errors keep
 `"Validation failed"` with the field messages under `details`.
 
-Deleting a user, setting the user's status to `INACTIVE`, or changing the user's role revokes the user's authorizations and consents; reactivation restores nothing. After a role change the user's refresh tokens no longer work. A demotion applies to every token issued after it; a promotion applies after the user signs out (`/connect/logout`) and in again. Access tokens issued before the change stay valid until they expire (the client's access-token TTL). A request that sets the current role again revokes nothing.
+Deleting a user, setting the user's status to `INACTIVE`, or changing the user's role revokes the user's authorizations and consents; reactivation restores nothing. The user has to sign in again and then has the new role; §1 "When a New Sign-In Is Required" describes what happens to existing sessions and tokens. A request that sets the current role or status again requires no new sign-in.
 
 ### API Summary
 
@@ -715,10 +741,12 @@ returns the JSON.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /actuator/health` | Liveness probe — returns `{"status":"UP"}` |
+| `GET /actuator/health` | Kubernetes probes — returns `{"status":"UP"}`; `503` without the database |
+| `GET /actuator/health/liveness` | State of the process only, independent of the database |
+| `GET /actuator/health/readiness` | Ready for requests, including the database |
 | `GET /actuator/info` | Service metadata — name, version, etc. |
 
-Both endpoints are **unauthenticated** and accessible without tokens.
+These endpoints are **unauthenticated** and accessible without tokens.
 
 ### Kubernetes Probes
 
@@ -726,6 +754,8 @@ The deployment uses:
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget)
 - **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
+
+Each probe waits up to 5 s for the answer.
 
 ---
 
@@ -948,7 +978,7 @@ signature via `/oauth2/jwks` like any other token.
 
 2. **Token Expiry:** Access tokens expire after 15 minutes, refresh tokens after 7 days. Clients must implement token refresh logic. Per-client lifetimes can differ (`claude-mcp-hub`: 10 minutes, rotating refresh tokens). Do not send the same refresh token twice at the same time: both requests can get `invalid_grant` and the refresh token is revoked, so the user has to sign in again. This also applies to clients that reuse their refresh token (`furchert-ch`, `litellm`); one refresh after another works.
 
-3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses stateless JWT tokens.
+3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses JWT tokens and compares a user's token with the account. A session ends after 30 minutes without a request (before the sign-in after 15 minutes), 12 hours after the login, or with a change of the account (§1 "When a New Sign-In Is Required"). At most 3000 browsers that have not signed in keep a session (`app.session.max-anonymous`); beyond that one of these sessions is dropped, never one of a signed-in user: the oldest from the client network (IPv6: /64) with the most of them if it has more than 50, otherwise the oldest of all. A sign-in form whose session has ended leads to `/login?expired` with a message. After the sign-in the browser continues with the waiting `GET /oauth2/authorize` request (or with `/account/passkeys`, `/swagger-ui.html` or `/swagger-ui/index.html`, without their query); if nothing waits, it ends on `/login?signed-in`.
 
 4. **Key Rotation:** When RSA keys are rotated, all existing tokens become invalid immediately. Downstream services must fetch the new JWKS.
 
@@ -963,4 +993,9 @@ signature via `/oauth2/jwks` like any other token.
 
 6. **Device Token Revocation:** Deleting a device client stops *new* tokens from being issued; JWTs already held by a device stay valid until their `exp` (1-hour TTL by default) at any resource server that accepts them. Mosquitto does not check device tokens yet (infrastructure `docs/053-mqtt-device-authentication.md` is a draft). Cutting off issued tokens requires a signing-key rotation, which affects every client. Runbook: `DEPLOYMENT.md` "Revoke a device client".
 
-7. **RP-Initiated Logout Failure Mode:** An unresolvable `id_token_hint` (purged authorization, `sid` mismatch) only ends the IdP's local session and redirects to `/login?logout` when the hint is a token signed by this server — even if expired or already purged. Any other hint (missing, forged, garbage) gets the standard `400 invalid_token` error page and no session change, so a cross-site link cannot force a logout.
+7. **RP-Initiated Logout Failure Mode:** An unresolvable `id_token_hint` (purged authorization, `sid` mismatch) ends the IdP's local session only when the hint is an ID token of the signed-in user, even if expired or already purged; without a signed-in user the answer is the redirect to `/login?logout`. Any other hint gets a `400` error page and no session change (§2 "RP-Initiated Logout").
+
+8. **Request limits**, for every client:
+   - A request body has at most 64 KB; a longer one gets `413`, chunked or not, on every path.
+   - The parameters of an authorization request have at most 4096 characters together (form-encoded names and values); a longer one gets a `400` page with `invalid_request` instead of an error redirect.
+   - A user has at most 20 unfinished authorizations per client (consent page open, or code not exchanged). A new request is never refused; the oldest one is deleted, and its consent form then gets `400 invalid_request`, its code `invalid_grant`. A consent page is also deleted one hour after it was opened. In both cases the client starts a new authorization request.

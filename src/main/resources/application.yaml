@@ -21,8 +21,13 @@ spring:
 server:
   port: 8080
   forward-headers-strategy: native
+  tomcat:
+    # Same value as RequestBodyLimitFilter, which leaves chunked forms to Tomcat.
+    max-http-form-post-size: 64KB
   servlet:
     session:
+      # Idle time of signed-in sessions; before the sign-in app.session.anonymous-timeout applies.
+      timeout: 30m
       cookie:
         # Explicit instead of inferred from X-Forwarded-Proto (#106). Local http dev on a host other than
         # localhost: SERVER_SERVLET_SESSION_COOKIE_SECURE=false.
@@ -180,14 +185,34 @@ app:
     rp-id: auth.furchert.ch
     allowed-origins: [ https://auth.furchert.ch ]
 
+  # Sessions of browsers that have not signed in: shorter idle time, and beyond the maximum the oldest one is
+  # dropped (AnonymousSessions). The maximum goes with the JVM heap, DEPLOYMENT.md "Memory and session limits".
+  session:
+    anonymous-timeout: 15m
+    max-anonymous: 3000
+
 management:
   endpoints:
     web:
       exposure:
         include: health,info
+  endpoint:
+    health:
+      group:
+        # Liveness says nothing about the database: a restart does not repair it.
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState, db
 
 springdoc:
   api-docs:
     path: /api-docs
   swagger-ui:
     path: /swagger-ui.html
+
+logging:
+  level:
+    # Its start-up WARN says that an AuthenticationProvider bean replaces the automatic one. AccountLoginProvider does
+    # that on purpose.
+    org.springframework.security.config.annotation.authentication.configuration.InitializeUserDetailsBeanManagerConfigurer: ERROR

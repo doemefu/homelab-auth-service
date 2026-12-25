@@ -173,9 +173,10 @@ class ErrorResponseIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void loginPostWithoutCsrfTokenReturnsRenderedForbiddenBody() {
+    void postWithoutCsrfTokenReturnsRenderedForbiddenBody() {
+        // Not /login: a login form without its token leads back to the login page (RequestLimitsIntegrationTest).
         ResponseEntity<String> response = client().post()
-                .uri("/login")
+                .uri("/actuator/health")
                 // A real browser's full-page form submission sends "Accept: text/html, ...".
                 // Without an explicit Accept header, negotiation resolves to JSON (same as
                 // the wildcard case above) — sending it here exercises the actual browser
