@@ -48,7 +48,7 @@ auth-service (this service)
 | | Status Management | Users can be `ACTIVE` or `INACTIVE` |
 | **Administration** | Admin API | Full user CRUD with role elevation |
 | | Token Cleanup | Automatic purge of expired OAuth2 authorizations and of consent pages older than one hour (every 10 minutes) |
-| | Health Checks | `/actuator/health` for liveness/readiness |
+| | Health Checks | `/actuator/health` for startup/readiness, `/actuator/health/liveness` for liveness |
 | | OpenAPI Docs | Swagger UI at `/swagger-ui.html`, in-cluster only |
 
 ### Security Features
@@ -122,7 +122,7 @@ See [INTERFACES.md §2](./INTERFACES.md) for the payload and configuration.
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| GET | `/actuator/health` | None | Health check — K8s liveness/readiness |
+| GET | `/actuator/health` | None | Health check — K8s startup/readiness; `/actuator/health/liveness` for liveness |
 | GET | `/actuator/info` | None | Service metadata |
 | GET | `/swagger-ui.html` | Session (form login) | Swagger UI — interactive API documentation (in-cluster only) |
 | GET | `/api-docs` | Session (form login) | OpenAPI JSON specification (in-cluster only) |

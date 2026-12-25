@@ -165,8 +165,9 @@ If this stalls, revert the change (`git revert` the merge commit on `main`). Wit
 - **Endpoints:** `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`, `/actuator/info` (unauthenticated)
 - **Resources:** 1 CPU limit / 100m request, 512Mi memory limit / 256Mi request
 
-**Rollback:** images before `main-20261225T172913` do not have `/actuator/health/liveness`. Set `livenessProbe` in
-`k8s/deployment.yaml` back to `/actuator/health` before a rollback to one of them.
+**Rollback:** images before `main-20261225T172913` answer `/actuator/health/liveness` with a redirect to `/login`, so the
+probe would check nothing useful. Set `livenessProbe` in `k8s/deployment.yaml` back to `/actuator/health` before a
+rollback to one of them.
 
 ### Memory and session limits
 

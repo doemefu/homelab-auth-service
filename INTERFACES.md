@@ -742,7 +742,7 @@ returns the JSON.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /actuator/health` | Kubernetes probes — returns `{"status":"UP"}`; `503` without the database |
+| `GET /actuator/health` | startup and readiness probes — returns `{"status":"UP"}`; `503` without the database |
 | `GET /actuator/health/liveness` | State of the process only, independent of the database |
 | `GET /actuator/health/readiness` | Ready for requests, including the database |
 | `GET /actuator/info` | Service metadata — name, version, etc. |
