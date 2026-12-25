@@ -93,7 +93,7 @@ A missing or expired factor is answered by chain 1's access-denied handling: the
 E1 and E2 match on the flag only. Two side effects are possible for another OIDC client used **in the same browser session after** a step-up. They follow from the framework and are accepted:
 
 - `auth_time` in an id_token issued afterwards is the time of the passkey confirmation, because the framework uses the newest factor [S9].
-- The session id changes at step-up (§ 4.2). A logout started by an application whose id_token is older than the step-up can end on `/login?logout` instead of the application's own page. The session is ended either way.
+- The session id changes at step-up (§ 4.2). A logout started by an application whose id_token is older than the step-up ends the session, but lands on `/login?logout` instead of the application's own page, because the session registry follows the new id.
 
 `ExistingClientsUnchangedGateTest` is extended: with the flag on for `claude-mcp-hub`, every other client gets the same responses and claims with a password-only session.
 
@@ -200,7 +200,7 @@ A phone or a security key can be registered from a computer through the browser'
 
 - **Cloudflare Tunnel:** the origin is part of the data that the authenticator signs, and it is compared with the configured value, not with request headers. The tunnel and `forward-headers-strategy` therefore do not influence verification. The host name must stay the one users see.
 - **Session cookie:** unchanged (`Secure`, `HttpOnly`, `SameSite=Lax`). The step-up requests are same-origin; the entry from the client is a top-level `GET`, which `Lax` allows.
-- **Session timeout:** unchanged (Boot default, 30 minutes).
+- **Session timeout:** 30 minutes once signed in, 15 minutes before the sign-in (`INTERFACES.md`, Important Notes 3).
 - **CSP of the passkey pages only:** `default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'`. No inline script and no inline style. `/login` keeps its CSP without any script.
 - **Script:** one small own file. It starts the ceremony on a button press, not on page load, because browsers may require a user gesture. Without WebAuthn support the page says so. The framework's login script is not used, since it sends every failure to `/login?error`, which would be misleading here.
 - **Embedded browsers:** whether the sign-in window of every client application offers passkeys is not verified. Adding the connector in a desktop browser is the reference path.

@@ -169,18 +169,25 @@ GET /connect/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<registere
   - Authorizations are purged by `TokenCleanupScheduler` roughly 7 days after login (the
     refresh-token TTL).
   - An ID token issued in a different IdP browser session (`sid` mismatch) is rejected.
+  - A passkey confirmation or a second sign-in in the same browser session changes the session id, so a
+    logout with an ID token issued before it ends the IdP session but lands on `/login?logout` instead of
+    the `post_logout_redirect_uri`.
 - On success: the IdP session is ended and the browser is redirected to the registered
   `post_logout_redirect_uri`.
-- On error: if `id_token_hint` is a token **signed by this server** (even if it is
-  expired or its authorization row has already been purged), the IdP still ends its
-  local session and redirects to `/login?logout` — never to the requested URI, since it
-  cannot be validated against the registered client without a resolvable
-  `id_token_hint`. Any other hint (missing, forged, garbage) gets the standard
-  `400 invalid_token` error page instead, and the IdP session is left untouched — this
-  keeps `/connect/logout?id_token_hint=<anything>` from being usable as a cross-site
-  forced-logout link.
+- On error (the hint does not resolve, for example because its authorization row has been purged):
+
+  | Hint | Signed in at the IdP | Answer |
+  |------|----------------------|--------|
+  | missing, or not signed by this server | yes or no | `400` error page, session unchanged |
+  | signed by this server | no | redirect to `/login?logout` |
+  | an ID token (also an expired one) whose `sub` is the signed-in user | yes | the IdP session ends, redirect to `/login?logout` |
+  | an ID token of another user, or a token of another type | yes | `400` error page, session unchanged |
+
+  The redirect never goes to the requested URI, which cannot be validated against the registered client without
+  a resolvable hint.
 - RPs whose own session outlives ~7 days (e.g. furchert-ch's 30-day sliding Auth.js
-  session) should expect the `/login?logout` landing in that case, not an error page.
+  session) should expect the `/login?logout` landing in that case, not an error page,
+  unless another user is signed in at the IdP (`400` page).
 - **ID tokens are never valid bearer tokens.** `id_token_hint` at this endpoint is the
   only use of an ID token that this IdP accepts. RPs may therefore pass the ID token in the
   logout redirect URL: furchert-ch does this, and the hint then also shows up in browser
@@ -718,10 +725,12 @@ returns the JSON.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /actuator/health` | Liveness probe — returns `{"status":"UP"}` |
+| `GET /actuator/health` | Kubernetes probes — returns `{"status":"UP"}`; `503` without the database |
+| `GET /actuator/health/liveness` | State of the process only, independent of the database |
+| `GET /actuator/health/readiness` | Ready for requests, including the database |
 | `GET /actuator/info` | Service metadata — name, version, etc. |
 
-Both endpoints are **unauthenticated** and accessible without tokens.
+These endpoints are **unauthenticated** and accessible without tokens.
 
 ### Kubernetes Probes
 
@@ -729,6 +738,8 @@ The deployment uses:
 - **Startup Probe:** `GET /actuator/health` (5s period, 60 failures — 300s budget)
 - **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
+
+Each probe waits up to 5 s for the answer.
 
 ---
 
@@ -950,7 +961,7 @@ signature via `/oauth2/jwks` like any other token.
 
 2. **Token Expiry:** Access tokens expire after 15 minutes, refresh tokens after 7 days. Clients must implement token refresh logic. Per-client lifetimes can differ (`claude-mcp-hub`: 10 minutes, rotating refresh tokens). Do not send the same refresh token twice at the same time: both requests can get `invalid_grant` and the refresh token is revoked, so the user has to sign in again. This also applies to clients that reuse their refresh token (`furchert-ch`, `litellm`); one refresh after another works.
 
-3. **Session Management:** The OIDC login flow uses cookie-based sessions, which end after 30 minutes without a request, 12 hours after the login, or with a change of the account (§1 "When a New Sign-In Is Required"). The User CRUD API uses JWT tokens and compares a user's token with the account.
+3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses JWT tokens and compares a user's token with the account. A session ends after 30 minutes without a request (before the sign-in after 15 minutes), 12 hours after the login, or with a change of the account (§1 "When a New Sign-In Is Required"). At most 3000 browsers that have not signed in keep a session (`app.session.max-anonymous`); beyond that one of these sessions is dropped, never one of a signed-in user: the oldest from the client network (IPv6: /64) with the most of them if it has more than 50, otherwise the oldest of all. A sign-in form whose session has ended leads to `/login?expired` with a message. After the sign-in the browser continues with the waiting `GET /oauth2/authorize` request (or with `/account/passkeys`, `/swagger-ui.html` or `/swagger-ui/index.html`, without their query); if nothing waits, it ends on `/login?signed-in`.
 
 4. **Key Rotation:** When RSA keys are rotated, all existing tokens become invalid immediately. Downstream services must fetch the new JWKS.
 
@@ -965,4 +976,9 @@ signature via `/oauth2/jwks` like any other token.
 
 6. **Device Token Revocation:** Deleting a device client stops *new* tokens from being issued; JWTs already held by a device stay valid until their `exp` (1-hour TTL by default) at any resource server that accepts them. Mosquitto does not check device tokens yet (infrastructure `docs/053-mqtt-device-authentication.md` is a draft). Cutting off issued tokens requires a signing-key rotation, which affects every client. Runbook: `DEPLOYMENT.md` "Revoke a device client".
 
-7. **RP-Initiated Logout Failure Mode:** An unresolvable `id_token_hint` (purged authorization, `sid` mismatch) only ends the IdP's local session and redirects to `/login?logout` when the hint is a token signed by this server — even if expired or already purged. Any other hint (missing, forged, garbage) gets the standard `400 invalid_token` error page and no session change, so a cross-site link cannot force a logout.
+7. **RP-Initiated Logout Failure Mode:** An unresolvable `id_token_hint` (purged authorization, `sid` mismatch) ends the IdP's local session only when the hint is an ID token of the signed-in user, even if expired or already purged; without a signed-in user the answer is the redirect to `/login?logout`. Any other hint gets a `400` error page and no session change (§2 "RP-Initiated Logout").
+
+8. **Request limits**, for every client:
+   - A request body has at most 64 KB; a longer one gets `413`, chunked or not, on every path.
+   - The parameters of an authorization request have at most 4096 characters together (form-encoded names and values); a longer one gets a `400` page with `invalid_request` instead of an error redirect.
+   - A user has at most 20 unfinished authorizations per client (consent page open, or code not exchanged). A new request is never refused; the oldest one is deleted, and its consent form then gets `400 invalid_request`, its code `invalid_grant`. A consent page is also deleted one hour after it was opened. In both cases the client starts a new authorization request.

@@ -82,15 +82,18 @@ final class AuthCodeFlow {
 
     /** Same claims, re-signed with the service's real key and the given typ header (G2 positive control). */
     String resign(String jwt, String typ) {
-        return resign(jwt, typ, null);
+        return resign(jwt, typ, Map.of());
     }
 
     /** As {@link #resign(String, String)}, with {@code aud} replaced when {@code audience} is not null. */
     String resign(String jwt, String typ, String audience) {
+        return resign(jwt, typ, audience == null ? Map.of() : Map.of("aud", java.util.List.of(audience)));
+    }
+
+    /** As {@link #resign(String, String)}, with some claims replaced. */
+    String resign(String jwt, String typ, Map<String, Object> replaced) {
         Map<String, Object> claims = new java.util.LinkedHashMap<>(payload(jwt));
-        if (audience != null) {
-            claims.put("aud", java.util.List.of(audience));
-        }
+        claims.putAll(replaced);
         JwtClaimsSet.Builder b = JwtClaimsSet.builder();
         claims.forEach((k, v) -> b.claim(k, switch (k) {
             case "iat", "exp", "nbf" -> Instant.ofEpochSecond(((Number) v).longValue());

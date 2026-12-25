@@ -3,6 +3,7 @@ package ch.furchert.homelab.auth.config;
 import ch.furchert.homelab.auth.entity.User;
 import ch.furchert.homelab.auth.security.AccountSignIn;
 import ch.furchert.homelab.auth.security.AuditingAuthorizationConsentService;
+import ch.furchert.homelab.auth.security.BoundedAuthorizationService;
 import ch.furchert.homelab.auth.security.ClientAuthenticationErrorHandler;
 import ch.furchert.homelab.auth.security.ClientAuthorizationRequestValidator;
 import ch.furchert.homelab.auth.security.ClientUserAllowlist;
@@ -32,10 +33,12 @@ import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcOperations;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.FactorGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -44,6 +47,7 @@ import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.JwtException;
@@ -170,20 +174,16 @@ public class AuthorizationServerConfig {
      * Server's default handler turns that into a bare {@code 400 invalid_token} error
      * page and leaves the IdP's own session alive.
      * <p>
-     * Ending the local session on <em>any</em> logout failure would turn this GET endpoint
-     * into a cross-site forced-logout link — e.g. {@code <img src="/connect/logout?id_token_hint=garbage">}
-     * embedded on an unrelated site would log the victim out, regardless of whether
-     * {@code id_token_hint} ever belonged to them. To close that hole, the local session is
-     * only ended when the hint is a JWT whose <em>signature</em> verifies against this
-     * server's own signing key ({@link #idTokenHintSignatureDecoder()}) — proof
-     * that it was genuinely issued by this IdP to some past RP session, even though the
-     * lookup above failed. Only the signature is checked (no timestamp/issuer validation):
-     * an expired or already-purged hint is still evidence of a legitimate former session
-     * and must still end it, matching the resolvable-hint success path. A forged or
-     * garbage hint cannot produce a valid signature and falls back to the standard
-     * behavior — {@code response.sendError(400, ...)} — leaving the IdP's session
-     * untouched.
-     * <p>
+     * This handler decides in the following order:
+     * <ol>
+     *   <li>The hint is not a JWT signed by this server ({@link #idTokenHintSignatureDecoder()}): the standard
+     *       {@code 400}. Only the signature is checked; an expired or already purged ID token still counts.</li>
+     *   <li>Nobody is signed in: the redirect below, without touching the session (a sign-in may be waiting in it).</li>
+     *   <li>The hint is an ID token ({@link IdTokenRejectingValidator#isIdToken}) of the signed-in user: the local
+     *       session ends, then the redirect.</li>
+     *   <li>Anything else, that is an ID token of another user or a token of another type: {@code 400}, and the
+     *       session stays. A GET link can carry any token, so only the user's own ID token ends the session.</li>
+     * </ol>
      * The redirect target is fixed to {@code /login?logout} rather than the client's
      * requested {@code post_logout_redirect_uri}: that URI can only be validated against
      * the registered client once the {@code id_token_hint} has resolved, so honoring it
@@ -193,26 +193,32 @@ public class AuthorizationServerConfig {
         JwtDecoder idTokenHintSignatureDecoder = idTokenHintSignatureDecoder();
         return (HttpServletRequest request, HttpServletResponse response, AuthenticationException exception) -> {
             String hint = request.getParameter("id_token_hint");
-            boolean genuine = false;
+            Jwt token = null;
             if (hint != null && !hint.isBlank()) {
                 try {
-                    idTokenHintSignatureDecoder.decode(hint);
-                    genuine = true;
+                    token = idTokenHintSignatureDecoder.decode(hint);
                 } catch (JwtException e) {
-                    genuine = false;
+                    // Stays null: not signed by this server.
                 }
             }
+            Authentication user = SecurityContextHolder.getContext().getAuthentication();
+            boolean signedIn = user != null && user.isAuthenticated() && !(user instanceof AnonymousAuthenticationToken);
+            boolean ownIdToken = signedIn && token != null && IdTokenRejectingValidator.isIdToken(token)
+                    && user.getName().equals(token.getSubject());
 
             if (exception instanceof OAuth2AuthenticationException oauth2Exception) {
                 OAuth2Error error = oauth2Exception.getError();
                 log.warn("OIDC logout rejected: {} ({}) — {}", error.getErrorCode(), error.getDescription(),
-                        genuine ? "server-signed id_token_hint, performing local logout"
-                                : "id_token_hint not verifiable, returning standard error response");
+                        token == null ? "id_token_hint not verifiable, returning standard error response"
+                                : !signedIn ? "server-signed id_token_hint, nobody is signed in"
+                                : ownIdToken ? "ID token of the signed-in user, performing local logout"
+                                : "id_token_hint is not an ID token of the signed-in user, session kept");
             }
 
-            if (genuine) {
-                new SecurityContextLogoutHandler().logout(request, response,
-                        SecurityContextHolder.getContext().getAuthentication());
+            if (ownIdToken) {
+                new SecurityContextLogoutHandler().logout(request, response, user);
+            }
+            if (ownIdToken || (token != null && !signedIn)) {
                 response.sendRedirect("/login?logout");
             } else if (exception instanceof OAuth2AuthenticationException oauth2Exception) {
                 response.sendError(HttpStatus.BAD_REQUEST.value(), oauth2Exception.getError().toString());
@@ -277,11 +283,13 @@ public class AuthorizationServerConfig {
         return new JdbcRegisteredClientRepository(jdbcOperations);
     }
 
+    /** At most 20 unfinished authorizations per user and client ({@link BoundedAuthorizationService}). */
     @Bean
     public OAuth2AuthorizationService authorizationService(
             JdbcOperations jdbcOperations,
             RegisteredClientRepository registeredClientRepository) {
-        return new JdbcOAuth2AuthorizationService(jdbcOperations, registeredClientRepository);
+        return new BoundedAuthorizationService(
+                new JdbcOAuth2AuthorizationService(jdbcOperations, registeredClientRepository), jdbcOperations);
     }
 
     /**

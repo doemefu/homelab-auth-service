@@ -72,7 +72,9 @@
     <p th:if="${param.error}" class="error">Invalid username or password.</p>
     <p th:if="${param.throttled}" class="error">Too many failed sign-in attempts. Wait a few minutes, then try again.</p>
     <p th:if="${param.logout}" class="info">You have been signed out.</p>
-    <form method="post" action="/login">
+    <p th:if="${param.expired}" class="error">This page was open for too long. Please sign in again.</p>
+    <p th:if="${signedIn}" class="info">You are signed in. Open the application you want to use.</p>
+    <form th:unless="${signedIn}" method="post" action="/login">
         <label for="username">Username</label>
         <input id="username" type="text" name="username" autocomplete="username" required autofocus/>
         <label for="password">Password</label>

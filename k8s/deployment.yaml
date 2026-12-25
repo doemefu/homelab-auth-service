@@ -33,6 +33,9 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            # Maximum heap for the 512Mi limit below; change both together (DEPLOYMENT.md "Memory and session limits").
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xmx160m"
             - name: DB_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -143,17 +146,20 @@ spec:
               port: 8080
             failureThreshold: 60
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health
               port: 8080
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /actuator/health
               port: 8080
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 3
       volumes:
         - name: rsa-keys

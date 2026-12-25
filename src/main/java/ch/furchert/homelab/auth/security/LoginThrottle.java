@@ -718,7 +718,7 @@ public class LoginThrottle {
     }
 
     /** IPv4 as is; IPv6 aggregated to its /64 (one subscriber); null when there is no IP. */
-    static String network(String ip) {
+    public static String network(String ip) {
         if (ip == null || ip.isBlank()) {
             return null;
         }
