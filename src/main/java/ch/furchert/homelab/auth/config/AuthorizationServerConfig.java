@@ -105,6 +105,7 @@ public class AuthorizationServerConfig {
                                                                       HashingGate hashingGate,
                                                                       RegisteredClientRepository registeredClientRepository,
                                                                       ClientSecretEncoder clientSecretEncoder,
+                                                                      JdbcOperations jdbcOperations,
                                                                       PasskeyRequirement passkeyRequirement) {
         http
                 .securityMatcher("/oauth2/**", "/.well-known/**", "/userinfo", "/connect/**")
@@ -120,7 +121,7 @@ public class AuthorizationServerConfig {
                                         // Cost-10 client-secret encoder, not the user-password bean (#150):
                                         // a secret whose cost is below the encoder's is re-encoded.
                                         return new ThrottlingClientSecretAuthenticationProvider(secret, loginThrottle,
-                                                hashingGate, registeredClientRepository, clientSecretEncoder.encoder());
+                                                hashingGate, registeredClientRepository, clientSecretEncoder.encoder(), jdbcOperations);
                                     });
                                     // Fail start-up rather than run without the client throttle.
                                     Assert.state(providers.stream().anyMatch(

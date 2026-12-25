@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -56,17 +57,19 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
     private final HashingGate hashingGate;
     private final RegisteredClientRepository registeredClients;
     private final PasswordEncoder encoder;
+    private final JdbcOperations jdbc;
 
     /** @param encoder for the client secrets; it is set on the delegate as well */
     public ThrottlingClientSecretAuthenticationProvider(ClientSecretAuthenticationProvider delegate,
                                                          LoginThrottle throttle, HashingGate hashingGate,
                                                          RegisteredClientRepository registeredClients,
-                                                         PasswordEncoder encoder) {
+                                                         PasswordEncoder encoder, JdbcOperations jdbc) {
         this.delegate = delegate;
         this.throttle = throttle;
         this.hashingGate = hashingGate;
         this.registeredClients = registeredClients;
         this.encoder = encoder;
+        this.jdbc = jdbc;
         delegate.setPasswordEncoder(withoutUpgrade(encoder));
     }
 
@@ -118,18 +121,22 @@ public class ThrottlingClientSecretAuthenticationProvider implements Authenticat
         }
     }
 
-    /** Stores an outdated secret ({noop}, lower cost) at the current cost, as SAS does, but only while a permit is free. */
+    /**
+     * Stores an outdated secret ({noop}, lower cost) at the current cost, but only while a permit is free and the stored
+     * value is still the checked one. The secret was correct, so a failure here only leaves the old value.
+     */
     private void reEncode(@Nullable RegisteredClient client, @Nullable String secret, HashingGate.Lane lane) {
         if (client == null || secret == null || !encoder.upgradeEncoding(client.getClientSecret())) {
             return;
         }
-        String encoded;
         try (HashingGate.Scope _ = hashingGate.useIfFree(lane)) {
-            encoded = encoder.encode(secret);
+            jdbc.update("UPDATE oauth2_registered_client SET client_secret = ? WHERE id = ? AND client_secret = ?",
+                    encoder.encode(secret), client.getId(), client.getClientSecret());
         } catch (TooManyRequestsException e) {
-            return;   // at one of the next authentications
+            log.debug("Client secret not re-encoded: no permit is free");   // at one of the next authentications
+        } catch (DataAccessException | IllegalArgumentException e) {
+            log.warn("Client secret not re-encoded: {}", e.getClass().getSimpleName());
         }
-        registeredClients.save(RegisteredClient.from(client).clientSecret(encoded).build());
     }
 
     @Override
