@@ -24,7 +24,11 @@ import java.util.Map;
 @Component
 public class SignInRequestCache extends HttpSessionRequestCache {
 
-    /** Equal to the limit for the authorization request itself, {@link ClientAuthorizationRequestValidator}. */
+    /**
+     * Same value as in {@link ClientAuthorizationRequestValidator}, but counted on the query as the browser sent it; the
+     * validator counts the decoded names and values, encoded again. Close to the limit a request can therefore pass there
+     * and not be saved here; the user then ends on {@code /login?signed-in} and starts again from the application.
+     */
     static final int MAX_QUERY_LENGTH = 4096;
 
     private static final String SAVED_REQUEST = "SPRING_SECURITY_SAVED_REQUEST";

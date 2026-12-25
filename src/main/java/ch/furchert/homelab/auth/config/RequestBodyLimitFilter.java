@@ -23,11 +23,13 @@ import java.nio.charset.StandardCharsets;
 /**
  * Answers 413 for a request body above {@value #MAX_BODY_BYTES} bytes, on every path and before anything reads it. A
  * body with a {@code Content-Length} is judged by that header, because the container delivers no more than it says. A
- * chunked body is read up to the limit first and then passed on.
+ * chunked body is read up to the limit first and then passed on, whatever its type and method.
  * <p>
- * Tomcat parses a posted form from its own stream, so a chunked one is left to
- * {@code server.tomcat.max-http-form-post-size}, which has the same value and also ends in 413. Never a Spring bean
- * itself (see {@link RequestBodyLimitConfig}).
+ * Tomcat fills the parameters of a posted form from its own stream, so it parses a chunked one here, before the count:
+ * {@code server.tomcat.max-http-form-post-size} has the same value and also ends in 413. What it leaves is counted.
+ * <p>
+ * A body of unknown length without {@code Transfer-Encoding} exists only in HTTP/2, which is off
+ * ({@code server.http2.enabled}). Never a Spring bean itself (see {@link RequestBodyLimitConfig}).
  */
 public class RequestBodyLimitFilter extends OncePerRequestFilter {
 
@@ -40,9 +42,12 @@ public class RequestBodyLimitFilter extends OncePerRequestFilter {
             tooLarge(response);
             return;
         }
-        if (request.getHeader(HttpHeaders.TRANSFER_ENCODING) == null || isPostedForm(request)) {
+        if (request.getHeader(HttpHeaders.TRANSFER_ENCODING) == null) {
             chain.doFilter(request, response);
             return;
+        }
+        if (isPostedForm(request)) {
+            request.getParameterMap();
         }
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length > MAX_BODY_BYTES) {
@@ -56,6 +61,7 @@ public class RequestBodyLimitFilter extends OncePerRequestFilter {
         response.sendError(HttpStatus.CONTENT_TOO_LARGE.value(), HttpStatus.CONTENT_TOO_LARGE.getReasonPhrase());
     }
 
+    /** The condition of Tomcat's {@code Request.doParseParameters}: only POST, the type without its parameters. */
     private static boolean isPostedForm(HttpServletRequest request) {
         String type = request.getContentType();
         return HttpMethod.POST.matches(request.getMethod()) && type != null

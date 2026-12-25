@@ -6,7 +6,10 @@ import ch.furchert.homelab.auth.repository.UserRepository;
 import ch.furchert.homelab.auth.service.TokenCleanupScheduler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -121,6 +124,31 @@ class AuthorizationLimitsIntegrationTest extends AbstractIntegrationTest {
                 .getResponse().getRedirectedUrl();
         flow.exchangePost(AuthCodeFlow.HUB, AuthCodeFlow.HUB_SECRET, AuthCodeFlow.param(callback, "code"),
                 AuthCodeFlow.HUB_CALLBACK, pkce, AuthCodeFlow.HUB_RESOURCE).andExpect(status().isOk());
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void aFailingDeletionOfOldCodesDoesNotFailTheSignIn(CapturedOutput output) throws Exception {
+        MockHttpSession session = login(USER);
+        AuthCodeFlow.Pkce pkce = AuthCodeFlow.pkce();
+        jdbc.execute("CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+        jdbc.execute("CREATE TRIGGER refuse_delete BEFORE DELETE ON oauth2_authorization FOR EACH ROW "
+                + "WHEN (OLD.principal_name = '" + USER + "') EXECUTE FUNCTION refuse_delete()");
+        try {
+            String code = null;
+            for (int i = 0; i < 22; i++) {
+                code = code(APP, session, pkce);
+            }
+            assertThat(rows(USER)).isEqualTo(22);
+            assertThat(output.getOut().lines().filter(line -> line.contains("Old unfinished authorizations not deleted")))
+                    .hasSize(2).noneMatch(line -> line.contains(USER));
+            exchange(code, pkce).andExpect(status().isOk());
+        } finally {
+            jdbc.execute("DROP FUNCTION refuse_delete() CASCADE");
+        }
+        code(APP, session, pkce);
+        assertThat(rows(USER)).isEqualTo(20 + 1);
     }
 
     private static MockHttpServletRequestBuilder consent(MvcResult page, MockHttpSession session) throws Exception {

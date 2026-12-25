@@ -1,6 +1,10 @@
 -- Age and lookup indexes for oauth2_authorization. Additive: the framework reads and writes with explicit column
 -- lists, so the previous image keeps working on this schema and the default fills the new column for it too.
---
+
+-- Fails instead of waiting behind a long transaction while every sign-in waits behind this one; the pod then restarts
+-- and tries again. Only for this transaction.
+SET LOCAL lock_timeout = '5s';
+
 -- created_at is the age of a row that has no authorization code yet (consent page open); every other timestamp of
 -- such a row is NULL. Existing rows get the time of this migration.
 ALTER TABLE oauth2_authorization

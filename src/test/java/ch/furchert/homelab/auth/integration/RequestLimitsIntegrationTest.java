@@ -34,6 +34,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.web.context.HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY;
@@ -47,7 +52,7 @@ import static org.springframework.security.web.context.HttpSessionSecurityContex
 @DirtiesContext
 class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
 
-    static final int MAX_ANONYMOUS = 5;
+    static final int MAX_ANONYMOUS = 60;
     private static final int LIMIT = 64 * 1024;
     private static final String FORM = "application/x-www-form-urlencoded";
     private static final String JSON = "application/json";
@@ -82,6 +87,7 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
     private final class Browser {
 
         private String cookie;
+        private String address;
 
         HttpResponse<String> get(String pathOrUrl) throws Exception {
             return send(request(pathOrUrl).GET());
@@ -112,6 +118,9 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
         private HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
             if (cookie != null) {
                 request.header("Cookie", cookie);
+            }
+            if (address != null) {
+                request.header("CF-Connecting-IP", address);
             }
             HttpResponse<String> response = http.send(request.build(), BodyHandlers.ofString());
             response.headers().firstValue("Set-Cookie").ifPresent(value -> cookie = value.split(";", 2)[0]);
@@ -163,6 +172,31 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
         for (String path : List.of("/login", "/oauth2/token")) {
             assertThat(new Browser().post(path, FORM, chunked("a=" + "x".repeat(LIMIT))).statusCode()).as(path).isEqualTo(413);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/login/webauthn", "/oauth2/token", "/login"})
+    void theLimitForChunkedBodiesDependsNeitherOnTheTypeNorOnTheMethod(String path) throws Exception {
+        String tooLong = "a=" + "x".repeat(LIMIT);
+        for (String type : List.of(FORM, "Application/X-WWW-Form-Urlencoded", FORM + ";charset=UTF-8",
+                " application/X-www-form-urlencoded ; charset=utf-8", "text/plain")) {
+            for (String method : List.of("POST", "PUT")) {
+                Browser browser = new Browser();
+                // The header makes the CSRF filter leave the parameters alone.
+                HttpResponse<String> response = browser.send(browser.request(path).header("Content-Type", type)
+                        .header("X-CSRF-TOKEN", "x").method(method, chunked(tooLong)));
+                assertThat(response.statusCode()).as(method + " " + type).isEqualTo(413);
+            }
+        }
+    }
+
+    @Test
+    void aChunkedFormWithADifferentlyWrittenTypeArrivesComplete() throws Exception {
+        Browser browser = new Browser();
+        String form = "username=" + USER + "&password=" + PASSWORD + "&_csrf="
+                + URLEncoder.encode(csrf(browser.get("/login")), StandardCharsets.UTF_8);
+        assertThat(location(browser.post("/login", "Application/X-WWW-Form-Urlencoded; charset=UTF-8", chunked(form))))
+                .isEqualTo("/login?signed-in");
     }
 
     @Test
@@ -269,22 +303,20 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
     @Test
     void aFullSessionLimitDropsTheOldestAnonymousSessionAndNobodyElse() throws Exception {
         List<Browser> signedIn = new ArrayList<>();
-        for (int i = 0; i < MAX_ANONYMOUS + 1; i++) {
+        for (int i = 0; i < 3; i++) {
             Browser browser = new Browser();
             browser.login();
             signedIn.add(browser);
         }
         Browser oldest = new Browser();
         String form = csrf(oldest.get("/login"));
-        for (int i = 0; i < 3 * MAX_ANONYMOUS; i++) {
+        for (int i = 0; i < 2 * MAX_ANONYMOUS; i++) {
             new Browser().get("/login");
         }
 
         assertThat(oldest.session()).isNull();
         assertThat(location(oldest.submitLogin(form, PASSWORD))).isEqualTo("/login?expired");
-        assertThat(Arrays.stream(context().getManager().findSessions())
-                .filter(session -> session.getSession().getAttribute(SPRING_SECURITY_CONTEXT_KEY) == null))
-                .hasSizeLessThanOrEqualTo(MAX_ANONYMOUS);
+        assertThat(anonymousSessions()).isLessThanOrEqualTo(MAX_ANONYMOUS);
         for (Browser browser : signedIn) {
             assertThat(browser.get("/login?signed-in").body()).contains("You are signed in.");
         }
@@ -293,6 +325,76 @@ class RequestLimitsIntegrationTest extends AbstractIntegrationTest {
         AuthCodeFlow.Pkce pkce = AuthCodeFlow.pkce();
         late.get(authorizePath(pkce));
         assertThat(location(late.get(location(late.login())))).startsWith("https://app.test.local/callback?code=");
+    }
+
+    private long anonymousSessions() {
+        return Arrays.stream(context().getManager().findSessions())
+                .filter(session -> session.getSession().getAttribute(SPRING_SECURITY_CONTEXT_KEY) == null).count();
+    }
+
+    @Test
+    void manySessionsFromOneAddressLeaveAFormOpenedElsewhereUsable() throws Exception {
+        Browser elsewhere = new Browser();
+        elsewhere.address = "192.0.2.1";
+        String form = csrf(elsewhere.get("/login"));
+        for (int i = 0; i < 2 * MAX_ANONYMOUS; i++) {
+            Browser browser = new Browser();
+            browser.address = "198.51.100.7";
+            browser.get("/login");
+        }
+        assertThat(location(elsewhere.submitLogin(form, PASSWORD))).isEqualTo("/login?signed-in");
+    }
+
+    @Test
+    void parallelRequestsAtTheLimitAreAllAnsweredAndTheLimitHolds() throws Exception {
+        for (int i = 0; i < MAX_ANONYMOUS; i++) {
+            new Browser().get("/login");
+        }
+        List<Callable<String>> work = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            boolean signIn = i % 15 == 0;
+            work.add(() -> {
+                Browser browser = new Browser();
+                if (signIn) {
+                    browser.address = "192.0.2.1";
+                    return location(browser.login());
+                }
+                return "" + browser.get("/login").statusCode();
+            });
+        }
+        try (ExecutorService pool = Executors.newFixedThreadPool(16)) {
+            List<String> answers = new ArrayList<>();
+            for (Future<String> answer : pool.invokeAll(work)) {
+                answers.add(answer.get());
+            }
+            assertThat(answers).containsOnly("200", "/login?signed-in");
+        }
+        assertThat(anonymousSessions()).isLessThanOrEqualTo(MAX_ANONYMOUS);
+    }
+
+    @Test
+    void anEndedSessionIsNoLongerNamedInAnIdToken() throws Exception {
+        assertThat(idTokenClaims(false)).containsKey("sid");
+        assertThat(idTokenClaims(true)).doesNotContainKey("sid");
+    }
+
+    private Map<String, Object> idTokenClaims(boolean endSessionFirst) throws Exception {
+        // The registry goes by username: no session of an earlier sign-in may be left.
+        Arrays.stream(context().getManager().findSessions()).forEach(Session::expire);
+        Browser browser = new Browser();
+        browser.login();
+        AuthCodeFlow.Pkce pkce = AuthCodeFlow.pkce();
+        String code = AuthCodeFlow.param(location(browser.get(authorizePath(pkce))), "code");
+        if (endSessionFirst) {
+            browser.session().getSession().invalidate();
+        }
+        String tokens = http.send(new Browser().request("/oauth2/token").header("Content-Type", FORM)
+                .header("Authorization", "Basic " + Base64.getEncoder().encodeToString(
+                        "test-client:test-secret".getBytes(StandardCharsets.UTF_8)))
+                .POST(BodyPublishers.ofString("grant_type=authorization_code&code=" + code + "&code_verifier=" + pkce.verifier()
+                        + "&redirect_uri=" + URLEncoder.encode("https://app.test.local/callback", StandardCharsets.UTF_8)))
+                .build(), BodyHandlers.ofString()).body();
+        return AuthCodeFlow.payload(tokens.split("\"id_token\":\"")[1].split("\"")[0]);
     }
 
     // --- health groups ---

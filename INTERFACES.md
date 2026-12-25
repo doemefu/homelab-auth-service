@@ -166,7 +166,8 @@ GET /connect/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<registere
   The redirect never goes to the requested URI, which cannot be validated against the registered client without
   a resolvable hint.
 - RPs whose own session outlives ~7 days (e.g. furchert-ch's 30-day sliding Auth.js
-  session) should expect the `/login?logout` landing in that case, not an error page.
+  session) should expect the `/login?logout` landing in that case, not an error page,
+  unless another user is signed in at the IdP (`400` page).
 - **ID tokens are never valid bearer tokens.** `id_token_hint` at this endpoint is the
   only use of an ID token that this IdP accepts. RPs may therefore pass the ID token in the
   logout redirect URL: furchert-ch does this, and the hint then also shows up in browser
@@ -716,6 +717,8 @@ The deployment uses:
 - **Liveness Probe:** `GET /actuator/health` (10s period, 3 failures)
 - **Readiness Probe:** `GET /actuator/health` (5s period, 3 failures)
 
+Each probe waits up to 5 s for the answer.
+
 ---
 
 ## 6. Configure a New OIDC Client
@@ -936,7 +939,7 @@ signature via `/oauth2/jwks` like any other token.
 
 2. **Token Expiry:** Access tokens expire after 15 minutes, refresh tokens after 7 days. Clients must implement token refresh logic. Per-client lifetimes can differ (`claude-mcp-hub`: 10 minutes, rotating refresh tokens). Do not send the same refresh token twice at the same time: both requests can get `invalid_grant` and the refresh token is revoked, so the user has to sign in again. This also applies to clients that reuse their refresh token (`furchert-ch`, `litellm`); one refresh after another works.
 
-3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses stateless JWT tokens. A session ends after 30 minutes without a request, before the sign-in after 15 minutes. At most 3000 browsers that have not signed in keep a session (`app.session.max-anonymous`); beyond that the oldest of these sessions is dropped, never one of a signed-in user. A sign-in form whose session has ended leads to `/login?expired` with a message. After the sign-in the browser continues with the waiting `GET /oauth2/authorize` request (or with `/account/passkeys` or `/swagger-ui.html`, without their query); if nothing waits, it ends on `/login?signed-in`.
+3. **Session Management:** The OIDC login flow uses cookie-based sessions. The User CRUD API uses stateless JWT tokens. A session ends after 30 minutes without a request, before the sign-in after 15 minutes. At most 3000 browsers that have not signed in keep a session (`app.session.max-anonymous`); beyond that one of these sessions is dropped, never one of a signed-in user: the oldest from the client network (IPv6: /64) with the most of them if it has more than 50, otherwise the oldest of all. A sign-in form whose session has ended leads to `/login?expired` with a message. After the sign-in the browser continues with the waiting `GET /oauth2/authorize` request (or with `/account/passkeys`, `/swagger-ui.html` or `/swagger-ui/index.html`, without their query); if nothing waits, it ends on `/login?signed-in`.
 
 4. **Key Rotation:** When RSA keys are rotated, all existing tokens become invalid immediately. Downstream services must fetch the new JWKS.
 

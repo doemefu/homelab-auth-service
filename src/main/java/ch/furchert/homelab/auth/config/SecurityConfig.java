@@ -27,6 +27,7 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 import org.springframework.security.web.header.writers.ContentSecurityPolicyHeaderWriter;
 import org.springframework.security.web.header.writers.DelegatingRequestMatcherHeaderWriter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.session.HttpSessionEventPublisher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.util.Assert;
 
@@ -103,8 +104,8 @@ public class SecurityConfig {
      * The failed-attempt throttle (#104) runs right before the form-login filter, after CSRF.
      * <p>
      * A sign-in form whose session has ended leads back to the form instead of a 403, and a sign-in that no request
-     * is waiting for ends on a page of its own ({@link SignInRequestCache} decides what waits). The framework's
-     * failure handler is replaced because it keeps the submitted form fields in the session.
+     * is waiting for ends on a page of its own ({@link SignInRequestCache} decides what waits). Own failure handler:
+     * only redirects, stores nothing in the session.
      */
     @Bean
     @Order(3)
@@ -192,6 +193,12 @@ public class SecurityConfig {
         Assert.isTrue(bcryptStrength >= 10 && bcryptStrength <= 16,
                 "app.password.bcrypt-strength must be between 10 and 16");
         return PasswordEncoders.delegating(bcryptStrength);
+    }
+
+    /** Tells the authorization server's session registry which sessions have ended; without it their entries stay. */
+    @Bean
+    HttpSessionEventPublisher httpSessionEventPublisher() {
+        return new HttpSessionEventPublisher();
     }
 
     /** OAuth client secrets: bcrypt cost 10, for the authorization server and device clients. */

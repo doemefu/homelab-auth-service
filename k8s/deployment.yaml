@@ -146,17 +146,20 @@ spec:
               port: 8080
             failureThreshold: 60
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health
               port: 8080
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /actuator/health
               port: 8080
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 3
       volumes:
         - name: rsa-keys
