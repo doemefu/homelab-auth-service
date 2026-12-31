@@ -92,7 +92,7 @@
 		<dependency>
 			<groupId>org.springdoc</groupId>
 			<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-			<version>3.3.0</version>
+			<version>3.3.1</version>
 		</dependency>
 
 		<!-- Spring Authorization Server (BOM-managed by Spring Boot 4.0.5) -->
